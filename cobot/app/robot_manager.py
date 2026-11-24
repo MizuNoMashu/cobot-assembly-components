@@ -7,6 +7,7 @@ la telemetria live via progress_callback.
 """
 
 import inspect
+import os
 import itertools
 import traceback
 from collections import deque
@@ -51,7 +52,7 @@ class RobotManager:
         self._last_operation: dict = {}
         self._cached_state: dict = {}
         self._socketio = None
-        self.event_log: deque = deque(maxlen=500)
+        self.event_log: deque = deque(maxlen=int(os.getenv("COBOT_EVENT_LOG_SIZE", "2000")))
         self._event_seq = itertools.count(1)
         self.sessions = SessionManager(
             notify=self._on_session_event, busy_fn=lambda: self.is_busy

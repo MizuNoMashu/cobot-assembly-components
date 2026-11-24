@@ -157,6 +157,9 @@ class ForceTaskParams:
     integral_limit: float = 8.0                   # N
     max_velocity_axial: float = 0.03              # m/s (limita la corsa libera)
     nullspace_stiffness: float = 10.0
+    # Avvitamento con asse [0,0,1]: la rotazione la fa il solo giunto 7 (coppia sul giunto),
+    # J1-J6 tengono posizione e orientamento. False = vecchio comportamento (Jᵀ·momento su tutti i giunti).
+    wrist_rotation: bool = True
     max_torque_step: float = 0.8                  # Nm per ciclo a 1 kHz
 
     # sicurezza
@@ -261,7 +264,7 @@ def make_params(mode: str, force: float, **kwargs: Any) -> ForceTaskParams:
 
 
 def precheck_wrist_range(params: ForceTaskParams, q: np.ndarray) -> None:
-    """Se si ruota attorno all'asse z del tool, la rotazione è del solo giunto 7."""
+    """Se si ruota attorno all'asse z del tool, la rotazione è del solo giunto 7 (wrist_rotation)."""
     if params.mode != "screw":
         return
     axis = params.axis_unit
@@ -403,6 +406,12 @@ class ForceTaskController:
         self.x_hold = np.asarray(x0, dtype=float).copy()
         self.R0 = np.asarray(R0, dtype=float).copy()
         self.a = R0 @ params.axis_unit
+        # l'asse del tool z coincide con l'asse del giunto 7 (TCP lungo z della flangia)
+        self.wrist = (
+            params.mode == "screw"
+            and params.wrist_rotation
+            and bool(np.allclose(params.axis_unit, [0.0, 0.0, 1.0], atol=1e-6))
+        )
 
         self.phase = Phase.BIAS
         self.x_start = self.x_hold.copy()
@@ -579,23 +588,44 @@ class ForceTaskController:
 
         # --- orientamento (con eventuale rotazione attorno all'asse)
         self._update_rotation(t)
-        R_d = rotation_about_axis(a, self.theta_ref) @ self.R0
-        e_o = rotation_vector(R_d @ R.T)
-        self.theta_actual = self.theta_ref - float(e_o @ a)
         k_o = p.rotational_stiffness
-        moment = k_o * e_o - 2.0 * math.sqrt(k_o) * w
-        m_ax_raw = float(moment @ a)
-        m_ax = float(np.clip(m_ax_raw, -p.max_torque, p.max_torque))
-        moment = moment - m_ax_raw * a + m_ax * a
-        torque_saturated = p.mode == "screw" and abs(m_ax_raw) >= 0.98 * p.max_torque
-        self._screw_checks(t, e_o, torque_saturated)
+        if self.wrist:
+            # La rotazione attorno all'asse la fa il solo giunto 7; J1-J6 mantengono
+            # posizione e orientamento "congelando" il contributo del braccio.
+            q7_rel = float(q[6] - self.q0[6])
+            R_d = rotation_about_axis(a, q7_rel) @ self.R0
+            e_o = rotation_vector(R_d @ R.T)
+            w_arm = w - float(dq[6]) * a
+            moment = k_o * e_o - 2.0 * math.sqrt(k_o) * w_arm
+            self.theta_actual = q7_rel
+            e_axial = self.theta_ref - q7_rel
+            tau7_raw = k_o * e_axial - 2.0 * math.sqrt(k_o) * float(dq[6])
+            tau7 = float(np.clip(tau7_raw, -p.max_torque, p.max_torque))
+            torque_saturated = abs(tau7_raw) >= 0.98 * p.max_torque
+        else:
+            R_d = rotation_about_axis(a, self.theta_ref) @ self.R0
+            e_o = rotation_vector(R_d @ R.T)
+            self.theta_actual = self.theta_ref - float(e_o @ a)
+            moment = k_o * e_o - 2.0 * math.sqrt(k_o) * w
+            m_ax_raw = float(moment @ a)
+            m_ax = float(np.clip(m_ax_raw, -p.max_torque, p.max_torque))
+            moment = moment - m_ax_raw * a + m_ax * a
+            e_axial = float(e_o @ a)
+            torque_saturated = p.mode == "screw" and abs(m_ax_raw) >= 0.98 * p.max_torque
+        self._screw_checks(t, e_axial, torque_saturated)
 
         # --- coppie
         wrench = np.concatenate([f_lat + a * axial_cmd, moment])
-        tau_task = J.T @ wrench
-        n_proj = np.eye(7) - J.T @ np.linalg.pinv(J.T)
-        kn = p.nullspace_stiffness
-        tau_null = n_proj @ (kn * (self.q0 - q) - 2.0 * math.sqrt(kn) * dq)
+        if self.wrist:
+            tau_task = np.zeros(7)
+            tau_task[:6] = J[:, :6].T @ wrench
+            tau_task[6] = tau7
+            tau_null = np.zeros(7)  # J1-J6 sono già vincolati dal compito: nessuna ridondanza
+        else:
+            tau_task = J.T @ wrench
+            n_proj = np.eye(7) - J.T @ np.linalg.pinv(J.T)
+            kn = p.nullspace_stiffness
+            tau_null = n_proj @ (kn * (self.q0 - q) - 2.0 * math.sqrt(kn) * dq)
         tau = tau_task + tau_null + coriolis
         tau = tau_prev + np.clip(tau - tau_prev, -p.max_torque_step, p.max_torque_step)
 
@@ -656,7 +686,7 @@ class ForceTaskController:
         duration = 1.875 * abs(p.angle) / p.angular_speed
         self.theta_ref = p.angle * compute_minimum_jerk_trajectory((t - self._rotation_t0) / duration)
 
-    def _screw_checks(self, t: float, e_o: np.ndarray, torque_saturated: bool) -> None:
+    def _screw_checks(self, t: float, e_axial: float, torque_saturated: bool) -> None:
         p = self.p
         if p.mode != "screw" or self.phase is not Phase.RUN or self._rotation_t0 is None:
             return
@@ -677,5 +707,5 @@ class ForceTaskController:
         else:
             self._torque_sat_since = None
         rotation_done = abs(p.angle - self.theta_ref) < 1e-6
-        if rotation_done and abs(float(e_o @ self.a)) < 0.05:
+        if rotation_done and abs(e_axial) < 0.05:
             self._begin_release(t, True, f"rotazione di {p.angle:.2f} rad completata")

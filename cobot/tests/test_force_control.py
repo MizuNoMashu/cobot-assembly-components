@@ -444,3 +444,15 @@ def test_screw_passes_validation():
     with pytest.raises(ValueError, match="asse"):
         precheck_screw_passes(make_params("screw", force=10.0, angle=1.0, axis_tool=(1, 0, 0)), gripper, 2, q)
     precheck_screw_passes(make_params("screw", force=10.0, angle=5.0), gripper, 4, np.array([0, 0, 0, 0, 0, 0, -2.9]))
+
+
+def test_screw_rotation_is_done_by_joint_7_only():
+    plant = SimPlant(wall(position=0.0))
+    q_start = plant.q.copy()
+    params = make_params("screw", force=8.0, angle=1.0, angular_speed=0.4, approach_speed=0.0, max_torque=3.0)
+    controller = _controller(plant, params)
+    assert controller.wrist
+    assert plant.run(controller, max_time=40.0)
+    drift = np.abs(plant.q - q_start)
+    assert drift[6] == pytest.approx(1.0, abs=0.1)
+    assert np.max(drift[:6]) < 0.05

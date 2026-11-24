@@ -117,7 +117,8 @@ class FrankaDeskAPI:
         self.verify_ssl = verify_ssl
         self.scheme = scheme
 
-        self.base_url = f"{self.scheme}://{self.robot_ip}"
+        # FRANKA_DESK_URL punta il client a una Desk API finta (simulatore)
+        self.base_url = os.getenv("FRANKA_DESK_URL") or f"{self.scheme}://{self.robot_ip}"
 
         self.session = requests.Session()
         self.session.auth = HTTPBasicAuth(self.username, self.password)

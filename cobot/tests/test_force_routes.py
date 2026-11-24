@@ -16,6 +16,7 @@ def client(monkeypatch):
         robot = type("R", (), {
             "get_state": lambda self: type("S", (), {"q": [0, -0.78, 0, -2.36, 0, 1.57, -2.5]})(),
             "motion": type("M", (), {
+                "move_cartesian_relative": lambda self, *a, **k: True,
                 "run_force_task": lambda self, params, progress_callback=None: True,
                 "run_screw_passes": lambda self, params, regrasp, iterations, progress_callback=None: True,
             })(),
@@ -74,3 +75,14 @@ def test_screw_iterations_invalid_is_400(client):
     assert client.post("/api/motion-force/screw", json={**base, "iterations": 1.5, "regrasp_mode": "none"}).status_code == 400
     assert client.post("/api/motion-force/screw", json={**base, "regrasp_mode": "none", "angle": 6.2}).status_code == 400
     assert client.started == []
+
+
+def test_cartesian_relative_uses_cartesian_motion(client):
+    r = client.post("/api/motion-cartesian/move-relative", json={"dz": 0.05, "speed_factor": 0.3})
+    assert r.status_code == 202
+    func, args, kwargs = client.started[-1]
+    from app.routes import robot as robot_routes
+
+    assert func == robot_routes.manager.robot.motion.move_cartesian_relative
+    assert args == (0.0, 0.0, 0.05, 0.0, 0.0, 0.0)
+    assert kwargs["speed_factor"] == 0.3

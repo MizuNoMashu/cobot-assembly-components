@@ -161,6 +161,7 @@ function renderTransactions(sessions, events) {
       const d = e.data;
       let label = e.event;
       if (e.event === 'op_started') label = `▶ ${esc(d.operation)}`;
+      if (e.event === 'command') label = `${d.status < 400 ? '<span class="ok">→</span>' : '<span class="bad">✘</span>'} ${esc(d.endpoint)} <span class="mut">HTTP ${d.status}${d.reason ? ' · ' + esc(d.reason) : ''}${d.body ? ' · ' + esc(d.body) : ''}</span>`;
       if (e.event === 'op_finished') label = `${d.success ? '<span class="ok">✔</span>' : '<span class="bad">✘</span>'} ${esc(d.operation)} ${d.error ? esc(d.error) : ''}`;
       return `<div class="ev"><span>${e.ts.slice(11, 23)}</span><b>${label}</b></div>`;
     }).join('');

@@ -612,7 +612,7 @@ def move_relative_cartesian():
         ), 400
 
     started = manager.run_async(
-        manager.robot.motion.move_relative,
+        manager.robot.motion.move_cartesian_relative,
         *deltas,
         speed_factor=speed_factor,
         tolerance=tolerance,
