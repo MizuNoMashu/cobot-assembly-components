@@ -9,6 +9,7 @@ import math
 
 from flask import Blueprint, request, jsonify
 from app.robot_manager import RobotManager
+from app.routes._session_guard import require_session
 from franka_controller import FrankaRobot
 from franka_controller.robot import EmergencyStop
 from franka_controller.force_control import (
@@ -384,6 +385,7 @@ def emergency_stop():
 
 
 @robot_bp.route("/robot/collision-behavior", methods=["POST"])
+@require_session
 def collision_behavior():
     """Set collision behavior.
 
@@ -447,6 +449,7 @@ def collision_behavior():
 
 
 @robot_bp.route("/motion/move-home", methods=["POST"])
+@require_session
 def move_home():
     """Move robot to home position.
 
@@ -488,6 +491,7 @@ def move_home():
 
 
 @robot_bp.route("/motion-position-control/move", methods=["POST"])
+@require_session
 def move_joints():
     """Move to joint positions.
 
@@ -549,6 +553,7 @@ def move_joints():
 
 
 @robot_bp.route("/motion-cartesian/move-relative", methods=["POST"])
+@require_session
 def move_relative_cartesian():
     """Move relative to current position.
 
@@ -618,6 +623,7 @@ def move_relative_cartesian():
 
 
 @robot_bp.route("/motion-cartesian/move", methods=["POST"])
+@require_session
 def move_cartesian():
     """Move to a cartesian pose.
 
@@ -702,6 +708,7 @@ def move_cartesian():
 
 
 @robot_bp.route("/motion-position-control/move-relative", methods=["POST"])
+@require_session
 def move_relative_joints():
     """Move relative to current position.
 
@@ -758,6 +765,7 @@ def move_relative_joints():
 
 
 @robot_bp.route("/motion/execute-trajectory", methods=["POST"])
+@require_session
 def execute_trajectory():
     """Execute a multi-waypoint joint trajectory.
 
@@ -844,6 +852,7 @@ def execute_trajectory():
 
 
 @robot_bp.route("/motion/execute-trajectory-fly", methods=["POST"])
+@require_session
 def execute_trajectory_fly():
     """Execute a joint trajectory as a fly motion (no stop at intermediate points).
 
@@ -1008,6 +1017,7 @@ def _force_task_response(mode, body, required, aliases=None, passes=False):
 
 
 @robot_bp.route("/motion-force/apply", methods=["POST"])
+@require_session
 def force_apply():
     """Press with a controlled force.
 
@@ -1060,6 +1070,7 @@ def force_apply():
 
 
 @robot_bp.route("/motion-force/insert", methods=["POST"])
+@require_session
 def force_insert():
     """Insert by pushing with a controlled force.
 
@@ -1111,6 +1122,7 @@ def force_insert():
 
 
 @robot_bp.route("/motion-force/screw", methods=["POST"])
+@require_session
 def force_screw():
     """Screw: push with a controlled force while rotating about the tool axis.
 
@@ -1194,6 +1206,7 @@ def force_screw():
 
 
 @robot_bp.route("/motion-position-control/move-impedance", methods=["POST"])
+@require_session
 def move_to_joint_positions_with_impedance():
     """Move to joint positions with impedance control.
     ---
@@ -1261,6 +1274,7 @@ def move_to_joint_positions_with_impedance():
 
 
 @robot_bp.route("/motion-joint-control/move", methods=["POST"])
+@require_session
 def impedance_control():
     """Move joints with impedance control.
     ---
@@ -1332,6 +1346,7 @@ def impedance_control():
 
 
 @robot_bp.route("/motion/pick-and-place", methods=["POST"])
+@require_session
 def pick_and_place():
     """
     Workflow pick-and-place completo (asincrono).

@@ -12,14 +12,16 @@ if os.getenv("FLASK_ENV") != "development":
     import eventlet
     eventlet.monkey_patch()
 
-from flask import Flask, jsonify, redirect
-from flask_socketio import SocketIO
+from flask import Flask, jsonify, redirect, request
+from flask_socketio import SocketIO, join_room
 from flasgger import Swagger
 
 from app.robot_manager import RobotManager
 from app.routes.robot import robot_bp
 from app.routes.gripper import gripper_bp
 from app.routes.desk_api import desk_bp
+from app.routes.sessions import sessions_bp
+from app.routes.debug import debug_bp
 
 # ------------------------------------------------------------------
 # App setup
@@ -124,6 +126,8 @@ manager.set_socketio(socketio)
 app.register_blueprint(robot_bp)
 app.register_blueprint(gripper_bp)
 app.register_blueprint(desk_bp)
+app.register_blueprint(sessions_bp)
+app.register_blueprint(debug_bp)
 
 # ------------------------------------------------------------------
 # Health check
@@ -159,15 +163,38 @@ def health():
 # WebSocket handlers
 # ------------------------------------------------------------------
 
+_sid_to_client: dict = {}
+
+
 @socketio.on("connect")
 def on_connect():
-    print(f"[WS] Client connesso: {socketio}")
+    """Il client può passare ?client_id=... per ricevere gli eventi delle proprie sessioni."""
+    client_id = request.args.get("client_id") or request.sid
+    _sid_to_client[request.sid] = client_id
+    join_room(client_id)
+    print(f"[WS] Client connesso: {client_id}")
     socketio.emit("status", manager.status_dict())
 
 
 @socketio.on("disconnect")
 def on_disconnect():
-    print("[WS] Client disconnesso")
+    client_id = _sid_to_client.pop(request.sid, request.sid)
+    print(f"[WS] Client disconnesso: {client_id}")
+    # chiude le sessioni solo se il client non ha altre connessioni aperte
+    if client_id not in _sid_to_client.values():
+        manager.sessions.close_client(client_id, "client_disconnected")
+
+
+def _session_watchdog():
+    while True:
+        socketio.sleep(1.0)
+        try:
+            manager.sessions.expire_idle()
+        except Exception as exc:
+            print(f"[SessionWatchdog] errore: {exc!r}")
+
+
+socketio.start_background_task(_session_watchdog)
 
 
 @socketio.on("get_state")

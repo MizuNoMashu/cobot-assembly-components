@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<title>Cobot – Session debugger</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#0f1317; --card:#171d23; --line:#27303a; --txt:#d8e0e8; --mut:#7d8b99;
+          --ok:#3fb27f; --warn:#e0a526; --bad:#e5534b; --info:#4c9be8; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font:13px/1.45 ui-monospace,Menlo,Consolas,monospace; }
+  header { display:flex; flex-wrap:wrap; gap:14px; align-items:center; padding:10px 16px;
+           border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); z-index:2; }
+  h1 { font-size:14px; margin:0 8px 0 0; }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--mut); margin:0 0 8px; }
+  main { display:grid; grid-template-columns: 1fr 1fr; gap:14px; padding:14px 16px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:12px; min-width:0; }
+  .wide { grid-column: 1 / -1; }
+  .pill { padding:1px 8px; border-radius:10px; font-size:11px; border:1px solid var(--line); }
+  .waiting{color:var(--warn)} .active{color:var(--ok)} .failed{color:var(--bad)}
+  .closed{color:var(--mut)} .expired{color:var(--mut)} .cancelled{color:var(--bad)}
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:5px; background:var(--mut); }
+  .on { background:var(--ok); } .off { background:var(--bad); } .busy { background:var(--warn); }
+  button { background:#222b34; color:var(--txt); border:1px solid var(--line); border-radius:4px;
+           padding:3px 9px; font:inherit; cursor:pointer; }
+  button:hover { border-color:var(--info); } button.danger { border-color:var(--bad); color:var(--bad); }
+  input { background:#0c1014; color:var(--txt); border:1px solid var(--line); border-radius:4px; padding:3px 7px; font:inherit; }
+  table { width:100%; border-collapse:collapse; }
+  th,td { text-align:left; padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--mut); font-weight:normal; }
+  .lane { display:flex; gap:8px; flex-wrap:wrap; align-items:stretch; }
+  .slot { border:1px solid var(--line); border-radius:6px; padding:8px 10px; min-width:150px; }
+  .slot.head { border-color:var(--ok); }
+  .tx { border-left:3px solid var(--line); padding:4px 0 4px 10px; margin-bottom:10px; }
+  .tx .ev { display:flex; gap:8px; color:var(--mut); }
+  .tx .ev b { color:var(--txt); font-weight:normal; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); }
+  #log { max-height:340px; overflow:auto; }
+  #log td:first-child, #log th:first-child { width:44px; }
+  .mut { color:var(--mut); }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Cobot · session debugger</h1>
+  <span><span id="d-conn" class="dot"></span><span id="s-conn">-</span></span>
+  <span>mode: <b id="s-mode">-</b></span>
+  <span>busy: <b id="s-busy">-</b></span>
+  <span>operazione: <b id="s-op">-</b></span>
+  <span>idle timeout: <b id="s-idle">-</b>s</span>
+  <span style="flex:1"></span>
+  <label><input type="checkbox" id="pause"> pausa</label>
+  <button class="danger" onclick="api('POST','/api/robot/stop')">STOP</button>
+  <button onclick="api('POST','/api/robot/recovery')">Recovery</button>
+</header>
+
+<main>
+  <section class="wide">
+    <h2>Coda FIFO</h2>
+    <div class="lane" id="lane"></div>
+  </section>
+
+  <section class="wide">
+    <h2>Nuova sessione / test comandi</h2>
+    <div class="row">
+      <input id="client" placeholder="client_id" value="debug-client">
+      <button onclick="openSession()">Apri sessione</button>
+      <span class="mut">poi usa i pulsanti nella tabella per mandare comandi con quella sessione</span>
+    </div>
+    <div id="msg" class="mut" style="margin-top:6px"></div>
+  </section>
+
+  <section class="wide">
+    <h2>Sessioni</h2>
+    <table>
+      <thead><tr><th>session</th><th>client</th><th>stato</th><th>pos</th><th>motivo / errore</th><th>azioni</th></tr></thead>
+      <tbody id="sessions"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Transazioni (per sessione)</h2>
+    <div id="tx"></div>
+  </section>
+
+  <section>
+    <h2>Timeline eventi</h2>
+    <label class="mut"><input type="checkbox" id="autoscroll" checked> segui ultimo</label>
+    <div id="log"><table><thead><tr><th>#</th><th>ora</th><th>evento</th><th>dati</th></tr></thead><tbody id="events"></tbody></table></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const short = id => id ? id.slice(0, 6) : '-';
+const PALETTE = ['#4c9be8','#e0a526','#3fb27f','#c678dd','#e5534b','#56b6c2','#d19a66','#98c379'];
+const color = id => PALETTE[parseInt((id || '0').slice(0, 4), 16) % PALETTE.length];
+
+async function api(method, url, body, sessionId) {
+  const headers = {'Content-Type': 'application/json'};
+  if (sessionId) headers['X-Session-Id'] = sessionId;
+  try {
+    const r = await fetch(url, {method, headers, body: body ? JSON.stringify(body) : undefined});
+    const data = await r.json().catch(() => ({}));
+    $('msg').textContent = `${method} ${url} → ${r.status} ${JSON.stringify(data)}`;
+    refresh();
+    return {status: r.status, data};
+  } catch (e) { $('msg').textContent = 'errore: ' + e; }
+}
+
+const openSession = () => api('POST', '/api/sessions', {client_id: $('client').value || undefined});
+const closeSession = id => api('DELETE', `/api/sessions/${id}`);
+const moveHome = id => api('POST', '/api/motion/move-home', {speed_factor: 0.2}, id);
+const gripperOpen = id => api('POST', '/api/gripper/open', {}, id);
+const gripperClose = id => api('POST', '/api/gripper/close', {}, id);
+
+function renderStatus(s, idle) {
+  $('d-conn').className = 'dot ' + (s.connected ? (s.busy ? 'busy' : 'on') : 'off');
+  $('s-conn').textContent = s.connected ? 'robot connesso' : 'robot non connesso';
+  $('s-mode').textContent = s.mode;
+  $('s-busy').textContent = s.busy;
+  $('s-op').textContent = s.current_operation || '-';
+  $('s-idle').textContent = idle;
+}
+
+function renderLane(q) {
+  const slot = (s, head) => `<div class="slot ${head ? 'head' : ''}" style="border-left:3px solid ${color(s.session_id)}">
+    <div>${head ? '▶ ATTIVA' : '#' + s.position}${s.state === 'failed' ? ' · <span class="failed">FAILED</span>' : ''}</div>
+    <div>${short(s.session_id)}</div><div class="mut">${esc(s.client_id)}</div></div>`;
+  const items = [];
+  if (q.active) items.push(slot(q.active, true));
+  q.queue.forEach(s => items.push(slot(s, false)));
+  $('lane').innerHTML = items.join('<div class="mut" style="align-self:center">→</div>') || '<span class="mut">nessuna sessione in coda</span>';
+}
+
+function renderSessions(list) {
+  $('sessions').innerHTML = [...list].reverse().map(s => {
+    const live = !['closed', 'expired', 'cancelled'].includes(s.state);
+    const act = live ? `
+      <button onclick="moveHome('${s.session_id}')">move-home</button>
+      <button onclick="gripperOpen('${s.session_id}')">grip open</button>
+      <button onclick="gripperClose('${s.session_id}')">grip close</button>
+      <button onclick="closeSession('${s.session_id}')">chiudi</button>` : '';
+    return `<tr>
+      <td><span class="dot" style="background:${color(s.session_id)}"></span>${short(s.session_id)}</td>
+      <td>${esc(s.client_id)}</td>
+      <td><span class="pill ${s.state}">${s.state}</span></td>
+      <td>${s.position ?? ''}</td>
+      <td class="mut">${esc(s.reason || '')} ${s.error ? '<span class="bad">' + esc(s.error) + '</span>' : ''}</td>
+      <td>${act}</td></tr>`;
+  }).join('');
+}
+
+function renderTransactions(sessions, events) {
+  const bySession = {};
+  events.forEach(e => { const id = e.data && e.data.session_id; if (id) (bySession[id] = bySession[id] || []).push(e); });
+  $('tx').innerHTML = [...sessions].reverse().map(s => {
+    const evs = (bySession[s.session_id] || []).map(e => {
+      const d = e.data;
+      let label = e.event;
+      if (e.event === 'op_started') label = `▶ ${esc(d.operation)}`;
+      if (e.event === 'op_finished') label = `${d.success ? '<span class="ok">✔</span>' : '<span class="bad">✘</span>'} ${esc(d.operation)} ${d.error ? esc(d.error) : ''}`;
+      return `<div class="ev"><span>${e.ts.slice(11, 23)}</span><b>${label}</b></div>`;
+    }).join('');
+    return `<div class="tx" style="border-left-color:${color(s.session_id)}">
+      <div>${short(s.session_id)} · ${esc(s.client_id)} · <span class="pill ${s.state}">${s.state}</span></div>${evs}</div>`;
+  }).join('') || '<span class="mut">nessuna transazione</span>';
+}
+
+function renderEvents(events) {
+  $('events').innerHTML = events.map(e => `<tr>
+    <td class="mut">${e.seq}</td><td class="mut">${e.ts.slice(11, 23)}</td>
+    <td>${esc(e.event)}</td>
+    <td class="mut" style="color:${color(e.data && e.data.session_id)}">${esc(JSON.stringify(e.data))}</td></tr>`).join('');
+  if ($('autoscroll').checked) { const l = $('log'); l.scrollTop = l.scrollHeight; }
+}
+
+async function refresh() {
+  if ($('pause').checked) return;
+  try {
+    const r = await fetch('/api/debug/state');
+    const d = await r.json();
+    renderStatus(d.status, d.idle_timeout);
+    renderLane(d.queue);
+    renderSessions(d.sessions);
+    renderTransactions(d.sessions, d.events);
+    renderEvents(d.events);
+  } catch (e) { $('s-conn').textContent = 'server non raggiungibile'; }
+}
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

@@ -6,8 +6,9 @@ Le operazioni gripper sono bloccanti lato pylibfranka ma hanno durata breve
 Le operazioni lunghe (homing) usano lo stesso pattern async del motion.
 """
 
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, g, request, jsonify
 from app.robot_manager import RobotManager
+from app.routes._session_guard import require_session
 
 gripper_bp = Blueprint("gripper", __name__, url_prefix="/api/gripper")
 manager = RobotManager()
@@ -19,6 +20,13 @@ def _not_connected():
 
 def _busy():
     return jsonify({"error": "robot occupato"}), 409
+
+
+def _mark_failed(error):
+    """Le operazioni sincrone fallite invalidano la sessione corrente (se c'è)."""
+    session_id = g.get("session_id")
+    if session_id:
+        manager.sessions.mark_failed(session_id, error)
 
 
 def _gripper():
@@ -149,6 +157,7 @@ def clear_gripper_errors():
 # ------------------------------------------------------------------
 
 @gripper_bp.route("/home", methods=["POST"])
+@require_session
 def gripper_home():
     """Home the gripper.
 
@@ -178,6 +187,7 @@ def gripper_home():
 
 
 @gripper_bp.route("/open", methods=["POST"])
+@require_session
 def gripper_open():
     """Open the gripper.
 
@@ -224,12 +234,16 @@ def gripper_open():
 
     try:
         result = g.open(width=width_mm / 1000.0, speed=speed)
+        if not result:
+            _mark_failed("operazione gripper terminata con esito negativo")
         return jsonify({"success": result}), 200
     except Exception as exc:
+        _mark_failed(str(exc))
         return jsonify({"error": str(exc)}), 500
 
 
 @gripper_bp.route("/close", methods=["POST"])
+@require_session
 def gripper_close():
     """Close the gripper.
 
@@ -272,12 +286,16 @@ def gripper_close():
 
     try:
         result = g.close(speed=speed)
+        if not result:
+            _mark_failed("operazione gripper terminata con esito negativo")
         return jsonify({"success": result}), 200
     except Exception as exc:
+        _mark_failed(str(exc))
         return jsonify({"error": str(exc)}), 500
 
 
 @gripper_bp.route("/grasp", methods=["POST"])
+@require_session
 def gripper_grasp():
     """Grasp with the gripper.
 
@@ -348,12 +366,16 @@ def gripper_grasp():
             epsilon_inner=epsilon_inner,
             epsilon_outer=epsilon_outer,
         )
+        if not result:
+            _mark_failed("operazione gripper terminata con esito negativo")
         return jsonify({"success": result}), 200
     except Exception as exc:
+        _mark_failed(str(exc))
         return jsonify({"error": str(exc)}), 500
 
 
 @gripper_bp.route("/release", methods=["POST"])
+@require_session
 def gripper_release():
     """Release the gripper.
 
@@ -396,8 +418,11 @@ def gripper_release():
 
     try:
         result = g.release(speed=speed)
+        if not result:
+            _mark_failed("operazione gripper terminata con esito negativo")
         return jsonify({"success": result}), 200
     except Exception as exc:
+        _mark_failed(str(exc))
         return jsonify({"error": str(exc)}), 500
 
 
@@ -427,8 +452,11 @@ def gripper_stop():
         return _not_connected()
     try:
         result = g.stop()
+        if not result:
+            _mark_failed("operazione gripper terminata con esito negativo")
         return jsonify({"success": result}), 200
     except Exception as exc:
+        _mark_failed(str(exc))
         return jsonify({"error": str(exc)}), 500
 
 
@@ -462,10 +490,12 @@ def gripper_reset_lock():
         g.reset_error_lock()
         return jsonify({"status": "ok", "mode": g.mode.value}), 200
     except Exception as exc:
+        _mark_failed(str(exc))
         return jsonify({"error": str(exc)}), 500
 
 
 @gripper_bp.route("/reconnect", methods=["POST"])
+@require_session
 def gripper_reconnect():
     """Reconnect the gripper.
 
@@ -499,4 +529,5 @@ def gripper_reconnect():
         g.reconnect()
         return jsonify({"status": "reconnected", "mode": g.mode.value}), 200
     except Exception as exc:
+        _mark_failed(str(exc))
         return jsonify({"error": str(exc)}), 500

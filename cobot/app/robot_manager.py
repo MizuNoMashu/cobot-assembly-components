@@ -7,7 +7,9 @@ la telemetria live via progress_callback.
 """
 
 import inspect
+import itertools
 import traceback
+from collections import deque
 from datetime import datetime, timezone
 from typing import Optional, Callable, Any
 
@@ -20,6 +22,9 @@ try:
 except ImportError:
     import threading
 
+from flask import g, has_app_context
+
+from app.session_manager import SessionManager
 from franka_controller import FrankaRobot
 from franka_controller.robot import EMERGENCY_STOP_MESSAGE, EmergencyStop
 
@@ -46,6 +51,11 @@ class RobotManager:
         self._last_operation: dict = {}
         self._cached_state: dict = {}
         self._socketio = None
+        self.event_log: deque = deque(maxlen=500)
+        self._event_seq = itertools.count(1)
+        self.sessions = SessionManager(
+            notify=self._on_session_event, busy_fn=lambda: self.is_busy
+        )
 
     # ------------------------------------------------------------------
     # Wiring
@@ -53,6 +63,19 @@ class RobotManager:
 
     def set_socketio(self, socketio) -> None:
         self._socketio = socketio
+
+    def log_event(self, event: str, data: dict) -> None:
+        """Timeline per il debugger (GET /api/debug/state)."""
+        self.event_log.append({
+            "seq": next(self._event_seq),
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "event": event,
+            "data": data,
+        })
+
+    def _on_session_event(self, event: str, data: dict, room: str) -> None:
+        self.log_event(event, data)
+        self._emit(event, data, room=room)
 
     # ------------------------------------------------------------------
     # Status helpers
@@ -83,8 +106,12 @@ class RobotManager:
     # SocketIO emit (thread-safe)
     # ------------------------------------------------------------------
 
-    def _emit(self, event: str, data: Any) -> None:
-        if self._socketio is not None:
+    def _emit(self, event: str, data: Any, room: Optional[str] = None) -> None:
+        if self._socketio is None:
+            return
+        if room is not None:
+            self._socketio.emit(event, data, to=room)
+        else:
             self._socketio.emit(event, data)
 
     # ------------------------------------------------------------------
@@ -129,13 +156,16 @@ class RobotManager:
         elif operation_name == "run_screw_passes" and len(args) >= 3:
             operation_name = f"force_screw ({args[2]} passate)"
         self._current_operation = operation_name
-
+        session_id = g.get("session_id") if has_app_context() else None
+        room = self.sessions.client_of(session_id)
         signature = inspect.signature(func)
         injected_kwargs = dict(kwargs)
         if "progress_callback" in signature.parameters or any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values()
         ):
             injected_kwargs["progress_callback"] = self._progress_callback
+
+        self.log_event("op_started", {"operation": operation_name, "session_id": session_id})
 
         def _run():
             try:
@@ -150,7 +180,13 @@ class RobotManager:
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                     "error": None if result else "Operazione terminata con esito negativo.",
                 }
-                self._emit(on_complete_event, {"success": bool(result)})
+                self.log_event("op_finished", {
+                    "operation": operation_name, "session_id": session_id,
+                    "success": bool(result), "error": self._last_operation["error"],
+                })
+                self._emit(on_complete_event, {"success": bool(result)}, room=room)
+                if not result:
+                    self.sessions.mark_failed(session_id, self._last_operation["error"])
             except Exception as exc:
                 error_info = traceback.format_exc()
                 print(f"[RobotManager] Async task failed: {exc!r}\n{error_info}")
@@ -160,12 +196,18 @@ class RobotManager:
                     "completed_at": datetime.now(timezone.utc).isoformat(),
                     "error": str(exc),
                 }
-                self._emit("motion_error", {"error": str(exc), "traceback": error_info})
+                self.log_event("op_finished", {
+                    "operation": operation_name, "session_id": session_id,
+                    "success": False, "error": str(exc),
+                })
+                self._emit("motion_error", {"error": str(exc), "traceback": error_info}, room=room)
+                self.sessions.mark_failed(session_id, str(exc))
             finally:
                 self._apply_emergency_stop()
                 self._cached_state = {}
                 self._current_operation = None
                 self._operation_lock.release()
+                self.sessions.poke(session_id)
 
         thread = threading.Thread(target=_run, daemon=True)
         thread.start()
@@ -206,6 +248,8 @@ class RobotManager:
                 print(f"[RobotManager] Stop gripper fallito: {exc}")
 
         print(f"[RobotManager] ARRESTO richiesto durante: {operation}")
+        self.log_event("stop_requested", {"operation": operation})
+        self.sessions.cancel_all("emergency_stop")
         return {"stop_requested": True, "operation": operation,
                 "message": "Arresto richiesto: il robot resta in ERROR_LOCKED "
                            "fino a POST /api/robot/recovery."}
