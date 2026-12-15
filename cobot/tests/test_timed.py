@@ -30,3 +30,21 @@ def test_reject(field,value):
     payload['points'][1][field] = value
     with pytest.raises(ValueError):
         TimedTrajectory(payload).check_limits(ValidationLimits())
+
+
+def test_bernstein_hull_is_not_the_peak_acceleration():
+    payload = plan()
+    payload['points'] = payload['points'][::2]
+    # Minimum jerk over 0.25s: a_peak=4.62, but control polygon reaches 16.
+    payload['points'][1]['time_from_start'] = .25
+    TimedTrajectory(payload).check_limits(ValidationLimits())
+    payload['points'][1]['time_from_start'] = .15
+    with pytest.raises(ValueError, match='accelerazione.*fr3_joint1'):
+        TimedTrajectory(payload).check_limits(ValidationLimits())
+
+
+def test_position_violation_identifies_joint():
+    payload = plan()
+    payload['points'][-1]['positions'][1] = .5
+    with pytest.raises(ValueError, match='posizione.*fr3_joint6'):
+        TimedTrajectory(payload).check_limits(ValidationLimits())
