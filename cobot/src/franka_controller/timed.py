@@ -12,6 +12,39 @@ def _number(value):
     return float(value)
 
 
+def _check_bounds(polygons, lower, upper, quantity, unit):
+    # Bernstein coefficients enclose the curve but need not be attained by it.
+    # Subdivide only ambiguous intervals at their midpoint (de Casteljau).
+    if not np.isfinite(polygons).all() or not np.all(lower < upper):
+        raise ValueError(f'Valori o limiti non validi per {quantity}')
+    segments = np.arange(len(polygons))
+    for depth in range(9):
+        outside = (polygons < lower) | (polygons > upper)
+        uncertain = outside.any(axis=(1, 2))
+        if not uncertain.any():
+            return
+        # Endpoints are actual values. At max depth reject any unresolved bound.
+        mask = outside.copy()
+        if depth < 8:
+            mask[:, 1:-1] = False
+        if mask.any():
+            row, index, joint = np.unravel_index(mask.argmax(), mask.shape)
+            value = polygons[row, index, joint]
+            hint = 'cambiare posa o orientamento' if quantity == 'posizione' else 'ridurre lo speed factor'
+            raise ValueError(
+                f'Limite di {quantity} non garantito: fr3_joint{joint+1}, segmento {segments[row]+1}, '
+                f'{value:.5f} {unit} fuori da [{lower[joint]:.5f}, {upper[joint]:.5f}]. {hint}.'
+            )
+        levels = [polygons[uncertain]]
+        while levels[-1].shape[1] > 1:
+            p = levels[-1]
+            levels.append(.5*p[:, 1:] + .5*p[:, :-1])
+        left = np.stack([p[:, 0] for p in levels], axis=1)
+        right = np.stack([p[:, -1] for p in reversed(levels)], axis=1)
+        polygons = np.concatenate((left, right))
+        segments = np.tile(segments[uncertain], 2)
+
+
 class TimedTrajectory:
     def __init__(self, data):
         if not isinstance(data, dict):
@@ -65,11 +98,12 @@ class TimedTrajectory:
         dt = self.dt[:, None]
         velocity = self.degree*np.diff(self.controls, axis=1)/dt
         acceleration = (self.degree-1)*np.diff(velocity, axis=1)/dt
-        if (not np.isfinite(acceleration).all() or np.any(self.controls < FR3_Q_MIN+limits.joint_margin)
-                or np.any(self.controls > FR3_Q_MAX-limits.joint_margin)
-                or np.any(np.abs(velocity) > FR3_DQ_MAX*limits.velocity_fraction)
-                or np.any(np.abs(acceleration) > FR3_DDQ_MAX*limits.acceleration_fraction)):
-            raise ValueError('Limiti articolari o dinamici non garantiti: ripianificare più lentamente')
+        vmax = FR3_DQ_MAX * limits.velocity_fraction
+        amax = FR3_DDQ_MAX * limits.acceleration_fraction
+        _check_bounds(self.controls, FR3_Q_MIN + limits.joint_margin, FR3_Q_MAX - limits.joint_margin,
+                      'posizione', 'rad')
+        _check_bounds(velocity, -vmax, vmax, 'velocità', 'rad/s')
+        _check_bounds(acceleration, -amax, amax, 'accelerazione', 'rad/s²')
 
     def q_at(self, t):
         i = np.clip(np.searchsorted(self.times, t, side='right')-1, 0, len(self.dt)-1)
