@@ -18,6 +18,7 @@ from franka_controller.force_control import (
     precheck_screw_passes,
 )
 from franka_controller.trajectory_validation import ValidationLimits
+from franka_controller.timed import TimedTrajectory
 
 robot_bp = Blueprint("robot", __name__, url_prefix="/api")
 manager = RobotManager()
@@ -849,6 +850,24 @@ def execute_trajectory():
             "precheck_timeout_sec": ValidationLimits.from_env().timeout_sec,
         }
     ), 202
+
+
+@robot_bp.route('/motion/execute-timed', methods=['POST'])
+@require_session
+def execute_timed():
+    """Execute a MoveIt JointTrajectory in seconds and radians."""
+    if not manager.is_connected:
+        return _not_connected()
+    if manager.is_busy:
+        return _busy()
+    try:
+        trajectory = TimedTrajectory(request.get_json(silent=True))
+    except (ValueError, OverflowError) as exc:
+        return jsonify(error=str(exc)), 400
+    if not manager.run_async(manager.robot.motion.execute_timed, trajectory):
+        return _busy()
+    return jsonify(status='accepted', operation='execute_timed', duration=trajectory.duration,
+                   precheck_timeout_sec=ValidationLimits.from_env().timeout_sec), 202
 
 
 @robot_bp.route("/motion/execute-trajectory-fly", methods=["POST"])

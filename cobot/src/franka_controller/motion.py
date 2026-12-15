@@ -764,7 +764,21 @@ class MotionController:
                 f"vel max={report['max_velocity_ratio'] * 100:.0f}%"
             )
 
+        return self._run_continuous(trajectory, tolerance, progress_callback, 'fly')
+
+    def execute_timed(self, trajectory, progress_callback=None):
+        self.robot._ensure_can_command()
+        limits = ValidationLimits.from_env()
+        trajectory.check_start(self.robot.get_state().q_d)
+        trajectory.check_limits(limits)
+        times, samples = trajectory.sample(dt=.01)
+        validate_sampled_trajectory(times, samples, limits, 'MoveIt')
+        trajectory.check_start(self.robot.get_state().q_d)
+        return self._run_continuous(trajectory, .04, progress_callback, 'moveit')
+
+    def _run_continuous(self, trajectory, tolerance, progress_callback, mode):
         target = trajectory.end_point
+        total_duration = trajectory.duration
         active_control = None
         control_finished = False
 
@@ -825,7 +839,7 @@ class MotionController:
                     ).reshape((4, 4), order="F")[:3, 3]
                     progress_callback({
                         "type": "motion_progress",
-                        "mode": "fly",
+                        "mode": mode,
                         "iteration": iteration,
                         "progress": round(progress * 100.0, 2),
                         "time_elapsed": round(time_elapsed, 4),
