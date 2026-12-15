@@ -6,11 +6,12 @@ immediatamente e streamano la telemetria via WebSocket (event: motion_progress).
 """
 
 import math
+import os
+from ipaddress import ip_address
 
 from flask import Blueprint, request, jsonify
 from app.robot_manager import RobotManager
 from app.routes._session_guard import require_session
-from franka_controller import FrankaRobot
 from franka_controller.robot import EmergencyStop
 from franka_controller.force_control import (
     make_params,
@@ -32,6 +33,13 @@ def _busy():
 
 def _not_connected():
     return jsonify({"error": "robot non connesso"}), 503
+
+
+def _is_local_request():
+    try:
+        return ip_address(request.remote_addr or "").is_loopback
+    except ValueError:
+        return False
 
 
 def _parse_trajectory_body(body):
@@ -87,19 +95,10 @@ def disconnect():
       409:
         description: Robot is not connected or is busy.
     """
-    if not manager.is_connected:
-        return jsonify({"error": "non connesso"}), 409
-    if manager.is_busy:
-        return _busy()
-
-    # Ferma il gripper prima di mollare il riferimento (come faceva Ctrl+C nel main originale)
     try:
-        manager.robot.gripper.stop()
-    except Exception:
-        pass
-
-    # Impostare a None → GC Python → destructor C++ pylibfranka chiude la connessione FCI
-    manager.robot = None
+        manager.disconnect_robot()
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
     return jsonify({"status": "disconnected"}), 200
 
 
@@ -131,7 +130,7 @@ def connect():
       500:
         description: Connection failed.
     """
-    if manager.is_connected:
+    if manager.is_connected and not manager.is_moveit_delegated:
         return jsonify(
             {
                 "status": "already_connected",
@@ -141,17 +140,51 @@ def connect():
         ), 200
 
     body = request.get_json(silent=True) or request.values.to_dict(flat=True) or {}
-    robot_ip = body.get("robot_ip", "172.16.0.3")
+    robot_ip = body.get("robot_ip", os.getenv("FRANKA_ROBOT_IP", "172.16.0.2"))
     enforce_realtime = bool(body.get("enforce_realtime", True))
 
     try:
-        manager.robot = FrankaRobot(
-            robot_ip=robot_ip, enforce_realtime=enforce_realtime
-        )
-        return jsonify({"status": "connected", "mode": manager.robot.mode.value}), 200
+        robot = manager.connect_robot(robot_ip, enforce_realtime)
+        return jsonify({"status": "connected", "mode": robot.mode.value}), 200
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
     except Exception as exc:
-        manager.robot = None
         return jsonify({"error": "connessione fallita", "message": str(exc)}), 500
+
+
+@robot_bp.route("/robot/moveit-lease/acquire", methods=["POST"])
+def acquire_moveit_lease():
+    if not _is_local_request():
+        return jsonify({"error": "endpoint lease MoveIt disponibile solo in locale"}), 403
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(manager.acquire_moveit_lease(body.get("lease_id"))), 200
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except Exception as exc:
+        return jsonify({"error": "cessione FCI a MoveIt fallita", "message": str(exc)}), 500
+
+
+@robot_bp.route("/robot/moveit-lease/release", methods=["POST"])
+def release_moveit_lease():
+    if not _is_local_request():
+        return jsonify({"error": "endpoint lease MoveIt disponibile solo in locale"}), 403
+    body = request.get_json(silent=True) or {}
+    lease_id = body.get("lease_id")
+    if not isinstance(lease_id, str) or not lease_id:
+        return jsonify({"error": "lease_id richiesto"}), 400
+    try:
+        return jsonify(manager.release_moveit_lease(lease_id)), 200
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except Exception as exc:
+        return jsonify({"error": "riconnessione Cobot fallita", "message": str(exc)}), 502
 
 
 # ------------------------------------------------------------------
@@ -186,7 +219,7 @@ def robot_config():
         ip = manager.robot.robot_ip
         enforce = manager.robot.enforce_realtime
     else:
-        ip = "172.16.0.3"
+        ip = os.getenv("FRANKA_ROBOT_IP", "172.16.0.2")
         enforce = True
 
     return jsonify(
@@ -224,8 +257,8 @@ def robot_state():
     try:
         return jsonify(manager.get_robot_state()), 200
     except Exception as exc:
-      status_code = 503 if manager.robot.mode.value == "error_locked" else 500
-      return jsonify({"error": str(exc)}), status_code
+        status_code = 503 if not manager.is_connected or manager.is_moveit_delegated else 500
+        return jsonify({"error": str(exc)}), status_code
 
 
 @robot_bp.route("/robot/status", methods=["GET"])
@@ -346,8 +379,10 @@ def recovery():
         return _not_connected()
     if manager.is_busy:
         return _busy()
-    success = manager.robot.automatic_error_recovery()
-    return jsonify({"success": success, "mode": manager.robot.mode.value}), 200
+    try:
+        return jsonify(manager.automatic_error_recovery()), 200
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
 
 
 @robot_bp.route("/robot/stop", methods=["POST"])

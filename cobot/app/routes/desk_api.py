@@ -18,6 +18,7 @@ La Desk API è l'API HTTP del robot Franka.
 from time import sleep
 from asyncio import sleep
 import traceback
+from functools import wraps
 
 from flask import Blueprint, request, jsonify
 
@@ -42,6 +43,17 @@ def _busy():
     return jsonify({
         "error": "robot occupato, attendere il completamento dell'operazione corrente"
     }), 409
+
+
+def _require_fci_owner(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        try:
+            with manager.fci_access():
+                return view(*args, **kwargs)
+        except RuntimeError as exc:
+            return jsonify({"error": str(exc)}), 409
+    return wrapped
 
 
 def _serialize_desk_error(error):
@@ -1024,6 +1036,7 @@ def desk_confirm_recovery():
 # ------------------------------------------------------------------
 
 @desk_bp.route("/prepare-fci", methods=["POST"])
+@_require_fci_owner
 def desk_prepare_fci():
     """Prepare robot for pylibfranka/libfranka usage.
     ---
@@ -1049,7 +1062,6 @@ def desk_prepare_fci():
 
     if desk is None:
         return _desk_not_connected()
-
     if manager.is_busy:
         return _busy()
 
@@ -1066,6 +1078,7 @@ def desk_prepare_fci():
 
 
 @desk_bp.route("/prepare-and-connect", methods=["POST"])
+@_require_fci_owner
 def desk_prepare_and_connect_robot():
     """Prepare Desk API and connect pylibfranka robot.
     ---
@@ -1100,7 +1113,6 @@ def desk_prepare_and_connect_robot():
 
     if desk is None:
         return _desk_not_connected()
-
     if manager.is_busy:
         return _busy()
 

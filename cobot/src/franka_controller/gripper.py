@@ -378,6 +378,15 @@ class GripperController:
             print(f"✗ Errore durante l'arresto: {error.message}")
             return False
 
+    def close(self) -> None:
+        """Stop the gripper and release its libfranka connection."""
+        if self._gripper is None:
+            return
+        if not self.stop():
+            raise RuntimeError("Impossibile fermare il gripper prima della disconnessione.")
+        self._gripper = None
+        self.mode = GripperMode.DISCONNECTED
+
     # ------------------------------------------------------------
     # Read methods
     # ------------------------------------------------------------

@@ -130,6 +130,16 @@ class FrankaRobot:
                 f"[{error.error_type.value}] Connessione fallita: {error.message}"
             ) from e
 
+    def close(self) -> None:
+        """Release the gripper and arm connections before another FCI owner starts."""
+        if self._robot is None:
+            return
+        self.gripper.close()
+        self._robot = None
+        self.motion = None
+        self.gripper = None
+        self.mode = RobotMode.DISCONNECTED
+
     @property
     def robot(self) -> pylibfranka.Robot:
         if self._robot is None:

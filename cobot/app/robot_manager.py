@@ -9,8 +9,10 @@ la telemetria live via progress_callback.
 import inspect
 import os
 import itertools
+import secrets
 import traceback
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Optional, Callable, Any
 
@@ -48,6 +50,8 @@ class RobotManager:
 
         self.robot: Optional[FrankaRobot] = None
         self._operation_lock = threading.Lock()
+        self._ownership_lock = threading.RLock()
+        self._moveit_lease: Optional[dict[str, Any]] = None
         self._current_operation: Optional[str] = None
         self._last_operation: dict = {}
         self._cached_state: dict = {}
@@ -87,6 +91,10 @@ class RobotManager:
         return self.robot is not None
 
     @property
+    def is_moveit_delegated(self) -> bool:
+        return self._moveit_lease is not None
+
+    @property
     def is_busy(self) -> bool:
         return self._operation_lock.locked()
 
@@ -96,12 +104,121 @@ class RobotManager:
         return {
             "connected": self.is_connected,
             "busy": busy,
-            "mode": self.robot.mode.value if self.is_connected else "disconnected",
+            "mode": self.robot.mode.value if self.is_connected else (
+                "moveit_delegated" if self.is_moveit_delegated else "disconnected"
+            ),
+            "delegated_to_moveit": self.is_moveit_delegated,
             "stop_requested": self.robot.stop_requested if self.is_connected else False,
             "current_operation": self._current_operation if busy else None,
             "progress": progress,
             "last_operation": dict(self._last_operation) if self._last_operation else None,
         }
+
+    def acquire_moveit_lease(self, lease_id: str) -> dict[str, str]:
+        if os.getenv("COBOT_ENABLE_MOVEIT_DELEGATION", "").lower() != "true":
+            raise PermissionError("La delega FCI a MoveIt non è abilitata.")
+        if not isinstance(lease_id, str) or not lease_id:
+            raise ValueError("lease_id richiesto.")
+
+        with self._ownership_lock:
+            if self._moveit_lease is not None:
+                if secrets.compare_digest(self._moveit_lease["id"], lease_id):
+                    return {
+                        "lease_id": lease_id,
+                        "status": "delegated_to_moveit",
+                        "robot_ip": self._moveit_lease["robot_ip"],
+                    }
+                raise RuntimeError("Una lease FCI MoveIt è già attiva.")
+            if self.is_busy:
+                raise RuntimeError("Impossibile cedere la FCI mentre il cobot è occupato.")
+            robot = self.robot
+            if robot is None:
+                raise RuntimeError("Connettere prima il cobot; nessuna sessione FCI da cedere.")
+            if robot.mode.value != "ready" or robot.stop_requested:
+                raise RuntimeError(
+                    "Il robot deve essere READY e senza stop richiesto prima di cedere la FCI."
+                )
+
+            lease = {
+                "id": lease_id,
+                "robot_ip": robot.robot_ip,
+                "enforce_realtime": robot.enforce_realtime,
+            }
+            robot.close()
+            self.robot = None
+            self._moveit_lease = lease
+            return {
+                "lease_id": lease["id"],
+                "status": "delegated_to_moveit",
+                "robot_ip": lease["robot_ip"],
+            }
+
+    def release_moveit_lease(self, lease_id: str) -> dict[str, str]:
+        with self._ownership_lock:
+            lease = self._moveit_lease
+            if lease is None or not secrets.compare_digest(lease["id"], lease_id):
+                raise ValueError("Lease FCI MoveIt inesistente o non valida.")
+            if self.is_busy:
+                raise RuntimeError("Impossibile riprendere la FCI mentre il cobot è occupato.")
+
+            robot = FrankaRobot(
+                robot_ip=lease["robot_ip"],
+                enforce_realtime=lease["enforce_realtime"],
+            )
+            self.robot = robot
+            self._moveit_lease = None
+            return {
+                "status": "connected",
+                "mode": robot.mode.value,
+                "robot_ip": robot.robot_ip,
+            }
+
+    @contextmanager
+    def fci_access(self):
+        with self._ownership_lock:
+            if self._moveit_lease is not None:
+                raise RuntimeError("FCI ceduta a MoveIt per il task corrente.")
+            yield
+
+    def connect_robot(self, robot_ip: str, enforce_realtime: bool) -> FrankaRobot:
+        with self._ownership_lock:
+            if self._moveit_lease is not None:
+                raise RuntimeError("FCI attualmente posseduta da MoveIt.")
+            if self.robot is not None:
+                return self.robot
+            robot = FrankaRobot(
+                robot_ip=robot_ip,
+                enforce_realtime=enforce_realtime,
+            )
+            self.robot = robot
+            return robot
+
+    def disconnect_robot(self) -> None:
+        with self._ownership_lock:
+            if self._moveit_lease is not None:
+                raise RuntimeError("FCI ceduta a MoveIt per il task corrente.")
+            if self.is_busy:
+                raise RuntimeError("Robot occupato.")
+            robot = self.robot
+            if robot is None:
+                raise RuntimeError("Robot non connesso.")
+            robot.close()
+            self.robot = None
+
+    def automatic_error_recovery(self) -> dict[str, Any]:
+        with self._ownership_lock:
+            if self._moveit_lease is not None:
+                raise RuntimeError("FCI ceduta a MoveIt per il task corrente.")
+            robot = self.robot
+            if robot is None:
+                raise RuntimeError("Robot non connesso.")
+            if not self._operation_lock.acquire(blocking=False):
+                raise RuntimeError("Robot occupato.")
+            try:
+                success = robot.automatic_error_recovery()
+                return {"success": success, "mode": robot.mode.value}
+            finally:
+                self._operation_lock.release()
 
     # ------------------------------------------------------------------
     # SocketIO emit (thread-safe)
@@ -140,8 +257,11 @@ class RobotManager:
         Ritorna True se il thread è stato avviato, False se il robot è occupato.
         Inietta progress_callback=self._progress_callback solo se il target lo supporta.
         """
-        if not self._operation_lock.acquire(blocking=False):
-            return False
+        with self._ownership_lock:
+            if self._moveit_lease is not None:
+                return False
+            if not self._operation_lock.acquire(blocking=False):
+                return False
 
         # uno stop richiesto per l'operazione precedente non deve fermare questa
         if self.robot is not None:
@@ -292,39 +412,41 @@ class RobotManager:
         - Se il robot è in movimento restituisce la cache aggiornata dal loop.
         - Se è idle acquisisce il lock ed esegue una read diretta.
         """
-        if not self.is_connected:
-            raise RuntimeError("Robot non connesso.")
+        with self._ownership_lock:
+            robot = self.robot
+            if robot is None:
+                raise RuntimeError("Robot non connesso.")
 
-        if self.robot.mode.value == "error_locked":
-            error = self.robot.last_error
-            message = error.message if error is not None else "Robot in ERROR_LOCKED."
-            raise RuntimeError(f"Robot in ERROR_LOCKED: {message}")
+            if robot.mode.value == "error_locked":
+                error = robot.last_error
+                message = error.message if error is not None else "Robot in ERROR_LOCKED."
+                raise RuntimeError(f"Robot in ERROR_LOCKED: {message}")
 
-        if self.is_busy:
-            if self._cached_state:
-                return dict(self._cached_state)
-            raise RuntimeError("Robot occupato, nessuno stato in cache ancora.")
+            if self.is_busy:
+                if self._cached_state:
+                    return dict(self._cached_state)
+                raise RuntimeError("Robot occupato, nessuno stato in cache ancora.")
 
-        with self._operation_lock:
-            state = self.robot.get_state()
-            pose = np.array(state.O_T_EE).reshape(4, 4, order="F")
-            pos = pose[:3, 3]
-            orientation = pose[:3, :3]
-            return {
-                "mode": self.robot.mode.value,
-                "joint_positions": list(state.q),
-                "joint_velocities": list(state.dq),
-                "cartesian_pose": {
-                    "position": {
-                        "x": float(pos[0]),
-                        "y": float(pos[1]),
-                        "z": float(pos[2]),
+            with self._operation_lock:
+                state = robot.get_state()
+                pose = np.array(state.O_T_EE).reshape(4, 4, order="F")
+                pos = pose[:3, 3]
+                orientation = pose[:3, :3]
+                return {
+                    "mode": robot.mode.value,
+                    "joint_positions": list(state.q),
+                    "joint_velocities": list(state.dq),
+                    "cartesian_pose": {
+                        "position": {
+                            "x": float(pos[0]),
+                            "y": float(pos[1]),
+                            "z": float(pos[2]),
+                        },
+                        "orientation": {
+                            "matrix": orientation.tolist(),
+                        },
                     },
-                    "orientation": {
-                        "matrix": orientation.tolist(),
-                    },
-                },
-                "external_forces": list(self.robot.get_external_forces()),
-                "cartesian_contact": list(self.robot.get_cartesian_contact()),
-                "cartesian_collision": list(self.robot.get_cartesian_collision()),
-            }
+                    "external_forces": list(robot.get_external_forces()),
+                    "cartesian_contact": list(robot.get_cartesian_contact()),
+                    "cartesian_collision": list(robot.get_cartesian_collision()),
+                }
