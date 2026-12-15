@@ -59,7 +59,7 @@ class RobotManager:
         self.event_log: deque = deque(maxlen=int(os.getenv("COBOT_EVENT_LOG_SIZE", "2000")))
         self._event_seq = itertools.count(1)
         self.sessions = SessionManager(
-            notify=self._on_session_event, busy_fn=lambda: self.is_busy or self.is_moveit_delegated
+            notify=self._on_session_event, busy_fn=lambda: self.is_busy
         )
 
     # ------------------------------------------------------------------
@@ -166,11 +166,7 @@ class RobotManager:
                 enforce_realtime=lease["enforce_realtime"],
             )
             self.robot = robot
-            active = self.sessions.snapshot()['active']
-            if active:
-                self.sessions.poke(active['session_id'])
             self._moveit_lease = None
-            self.sessions.poke()
             return {
                 "status": "connected",
                 "mode": robot.mode.value,

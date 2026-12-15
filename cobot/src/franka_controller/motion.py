@@ -597,7 +597,6 @@ class MotionController:
         segment_duration: Optional[float] = None,
         precheck: bool = True,
         precheck_limits: Optional[ValidationLimits] = None,
-        check_plan_start: bool = False,
     ) -> bool:
         """
         Esegue in sequenza una lista di waypoint articolari (7 valori ciascuno),
@@ -629,8 +628,6 @@ class MotionController:
         if precheck:
             self.robot._ensure_can_command()
             q_now = np.asarray(self.robot.get_state().q_d, dtype=float)
-            if check_plan_start and not np.allclose(q_now, waypoints[0], atol=.01, rtol=0):
-                raise ValueError('Stato iniziale cambiato: ripianificare con MoveIt')
             duration_each = segment_duration or (5.0 / speed_factor)
             report = validate_stop_and_go(
                 q_now,
@@ -688,7 +685,6 @@ class MotionController:
         blend_radius: float = 0.15,
         precheck: bool = True,
         precheck_limits: Optional[ValidationLimits] = None,
-        check_plan_start: bool = False,
     ) -> bool:
         """
         Esegue i waypoint articolari come un unico percorso continuo (fly-by):
@@ -734,8 +730,6 @@ class MotionController:
 
         limits = precheck_limits or ValidationLimits.from_env()
         q_start = np.asarray(self.robot.get_state().q_d, dtype=float)
-        if check_plan_start and not np.allclose(q_start, waypoints[0], atol=.01, rtol=0):
-            raise ValueError('Stato iniziale cambiato: ripianificare con MoveIt')
         requested_duration = (
             segment_duration * len(waypoints) if segment_duration is not None else None
         )
