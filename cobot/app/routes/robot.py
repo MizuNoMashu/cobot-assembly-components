@@ -862,7 +862,8 @@ def execute_trajectory():
     if manager.is_busy:
         return _busy()
 
-    parsed, error = _parse_trajectory_body(request.get_json(silent=True) or {})
+    body = request.get_json(silent=True) or {}
+    parsed, error = _parse_trajectory_body(body)
     if error is not None:
         return error
     waypoints, speed_factor, tolerance, segment_duration = parsed
@@ -870,6 +871,7 @@ def execute_trajectory():
     started = manager.run_async(
         manager.robot.motion.execute_trajectory,
         waypoints,
+        check_plan_start=body.get('check_plan_start') is True,
         speed_factor=speed_factor,
         tolerance=tolerance,
         segment_duration=segment_duration,
@@ -980,6 +982,7 @@ def execute_trajectory_fly():
     started = manager.run_async(
         manager.robot.motion.execute_trajectory_fly,
         waypoints,
+        check_plan_start=body.get('check_plan_start') is True,
         speed_factor=speed_factor,
         tolerance=tolerance,
         segment_duration=segment_duration,
