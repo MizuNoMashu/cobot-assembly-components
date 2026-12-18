@@ -22,6 +22,8 @@ try:
 except ImportError:
     import threading as _threading
 
+from .diagnostics import is_connection_error, robot_diagnostics
+
 EMERGENCY_STOP_MESSAGE = "Arresto di emergenza software richiesto dall'utente."
 
 
@@ -54,7 +56,10 @@ class RobotError:
     message: str
     timestamp: datetime
     recoverable: bool
+    # Mai l'eccezione: il suo traceback terrebbe vivi i frame dei loop di controllo
+    # (e quindi l'ActiveControl di libfranka) anche dopo la fine del movimento.
     original_exception: Optional[Exception] = None
+    exception_type: str = ""
 
 
 
@@ -73,6 +78,7 @@ class FrankaRobot:
         self,
         robot_ip: Optional[str] = None,
         enforce_realtime: bool = True,
+        gripper_homed: bool = False,
     ):
         self.robot_ip = robot_ip or os.getenv("FRANKA_ROBOT_IP", "172.16.0.2")
         self.enforce_realtime = enforce_realtime
@@ -84,6 +90,8 @@ class FrankaRobot:
         self.last_error: Optional[RobotError] = None
 
         self._stop_event = _threading.Event()
+        self.connection_lost = False
+        self.connection_error: Optional[str] = None
 
         self._connect()
 
@@ -91,7 +99,7 @@ class FrankaRobot:
         from .gripper import GripperController
 
         self.motion = MotionController(self)
-        self.gripper = GripperController(self.robot_ip)
+        self.gripper = GripperController(self.robot_ip, assume_homed=gripper_homed)
 
     # ------------------------------------------------------------
     # Connection
@@ -116,6 +124,7 @@ class FrankaRobot:
                 f"✓ Connesso al robot Franka all'indirizzo {self.robot_ip} "
                 f"con realtime_config={realtime_config}"
             )
+            self._check_initial_mode()
 
         except Exception as e:
             error = self._collect_error(
@@ -130,11 +139,48 @@ class FrankaRobot:
                 f"[{error.error_type.value}] Connessione fallita: {error.message}"
             ) from e
 
-    def close(self) -> None:
-        """Release the gripper and arm connections before another FCI owner starts."""
-        if self._robot is None:
+    def _check_initial_mode(self) -> None:
+        """Se il robot è già in Reflex/errore alla connessione, lo si segnala subito."""
+        try:
+            diagnostics = robot_diagnostics(self._robot.read_once())
+        except Exception:
             return
-        self.gripper.close()
+        mode = (diagnostics.get("robot_mode") or "").lower()
+        if "reflex" in mode:
+            errors = diagnostics["current_errors"] + diagnostics["last_motion_errors"]
+            self._enter_error_locked(
+                operation="connect",
+                exception=RuntimeError(
+                    "Il robot è in Reflex" + (f" ({', '.join(errors)})" if errors else "")
+                    + ": eseguire il Recovery prima di muoverlo."
+                ),
+                recoverable=True,
+            )
+
+    def read_diagnostics(self) -> dict:
+        """robot_mode, current_errors e last_motion_errors dallo stato (vuoto se non leggibile)."""
+        if self._robot is None:
+            return {}
+        try:
+            return robot_diagnostics(self._robot.read_once())
+        except Exception as exc:  # noqa: BLE001
+            return {"read_error": str(exc)}
+
+    def close(self, stop_gripper: bool = True) -> None:
+        """
+        Rilascia le connessioni di gripper e braccio, anche se sono cadute.
+
+        stop_gripper=False (cessione della FCI a MoveIt) non ferma il gripper:
+        con un oggetto in presa la pinza non deve allentarsi.
+        """
+        gripper = self.gripper
+        if gripper is not None:
+            try:
+                gripper.release_connection(stop=stop_gripper)
+            except Exception as exc:  # noqa: BLE001
+                # connessione persa: si registra l'errore ma si libera comunque tutto
+                print(f"[ROBOT] Chiusura del gripper non riuscita: {exc}")
+                self._collect_error(operation="close/gripper", exception=exc, recoverable=False)
         self._robot = None
         self.motion = None
         self.gripper = None
@@ -197,11 +243,14 @@ class FrankaRobot:
             message=str(exception),
             timestamp=datetime.datetime.now(),
             recoverable=recoverable,
-            original_exception=exception,
+            exception_type=type(exception).__name__,
         )
 
         self.errors.append(error)
         self.last_error = error
+        if is_connection_error(error.message):
+            self.connection_lost = True
+            self.connection_error = error.message
 
         return error
 
@@ -471,6 +520,8 @@ class FrankaRobot:
 
             self.mode =RobotMode.READY
             self.last_error = None
+            self.connection_lost = False
+            self.connection_error = None
             self.clear_stop()
 
             print("✓ Recovery automatico completato. Robot nuovamente READY.")

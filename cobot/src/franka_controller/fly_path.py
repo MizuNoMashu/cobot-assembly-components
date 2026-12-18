@@ -53,6 +53,49 @@ def _dedupe_vertices(vertices: Sequence[np.ndarray]) -> List[np.ndarray]:
     return out
 
 
+def simplify_vertices(
+    vertices: Sequence[np.ndarray],
+    tolerance: float,
+    keep: Sequence[int] = (),
+) -> List[np.ndarray]:
+    """
+    Riduce i vertici a quelli che servono (Ramer-Douglas-Peucker nello spazio dei giunti).
+
+    Primo e ultimo vertice e quelli in `keep` (indici nella lista ricevuta) restano sempre.
+    I punti di MoveIt sono fitti dove il robot accelera e frena: tenerli tutti rende i
+    raccordi minuscoli e il percorso lentissimo.
+    """
+    V = [np.asarray(v, dtype=float) for v in vertices]
+    if tolerance <= 0.0 or len(V) <= 2:
+        return V
+    anchors = sorted({0, len(V) - 1, *[i for i in keep if 0 <= i < len(V)]})
+    kept = set(anchors)
+
+    def distance(point, a, b):
+        ab = b - a
+        denom = float(np.dot(ab, ab))
+        if denom < 1e-18:
+            return float(np.linalg.norm(point - a))
+        t = min(max(float(np.dot(point - a, ab)) / denom, 0.0), 1.0)
+        return float(np.linalg.norm(point - (a + t * ab)))
+
+    stack = list(zip(anchors[:-1], anchors[1:]))
+    while stack:
+        first, last = stack.pop()
+        if last - first < 2:
+            continue
+        worst, index = 0.0, -1
+        for i in range(first + 1, last):
+            d = distance(V[i], V[first], V[last])
+            if d > worst:
+                worst, index = d, i
+        if worst > tolerance:
+            kept.add(index)
+            stack.append((first, index))
+            stack.append((index, last))
+    return [V[i] for i in sorted(kept)]
+
+
 def split_at_reversals(vertices: Sequence[np.ndarray]) -> List[List[np.ndarray]]:
     """Spezza la lista di vertici dove la direzione si inverte quasi del tutto."""
     parts: List[List[np.ndarray]] = [[vertices[0]]]
@@ -226,6 +269,8 @@ def plan_fly_trajectory(
     requested_duration: Optional[float] = None,
     limits: Optional[ValidationLimits] = None,
     ramp_fraction: float = 0.2,
+    simplify_tolerance: float = 0.0,
+    keep_indices: Sequence[int] = (),
 ) -> FlyTrajectory:
     """
     Costruisce la traiettoria fly attraverso i waypoint a partire da q_start.
@@ -237,6 +282,9 @@ def plan_fly_trajectory(
         requested_duration: durata totale desiderata [s]. Se i limiti di
             velocità/accelerazione non la permettono, la durata viene
             allungata (mai accorciata): vedi FlyTrajectory.summary()["limited_by"].
+        simplify_tolerance: se > 0 i waypoint vengono ridotti ai punti significativi
+            (scarto massimo dal percorso originale in rad); keep_indices sono gli
+            indici dei waypoint (0 = primo) che non vanno mai eliminati.
     """
     if not (blend_radius >= 0.0 and math.isfinite(blend_radius)):
         raise ValueError("blend_radius deve essere finito e >= 0")
@@ -248,7 +296,11 @@ def plan_fly_trajectory(
         raise ValueError("ramp_fraction deve essere in (0, 0.5)")
     limits = limits or ValidationLimits.from_env()
 
-    vertices = _dedupe_vertices([np.asarray(q_start, dtype=float), *map(np.asarray, waypoints)])
+    raw = [np.asarray(q_start, dtype=float), *map(np.asarray, waypoints)]
+    if simplify_tolerance > 0.0:
+        # keep_indices contano i waypoint a partire da 0: nella lista c'è q_start davanti
+        raw = simplify_vertices(raw, simplify_tolerance, [i + 1 for i in keep_indices])
+    vertices = _dedupe_vertices(raw)
     if len(vertices) < 2:
         return FlyTrajectory()
 

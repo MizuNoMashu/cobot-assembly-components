@@ -41,7 +41,7 @@ from .utils import compute_minimum_jerk_trajectory
 
 MAX_FORCE_N = 40.0
 MAX_TORQUE_NM = 6.0
-MODES = ("hold", "insert", "screw")
+MODES = ("hold", "insert", "screw", "contact")
 
 
 class ForceTaskFailed(Exception):
@@ -192,6 +192,8 @@ class ForceTaskParams:
             raise ValueError("axis deve essere un vettore 3D non nullo.")
         if not (0.0 < self.force <= MAX_FORCE_N):
             raise ValueError(f"force deve essere in (0, {MAX_FORCE_N}] N.")
+        if self.mode == "contact" and not self.approach_speed > 0.0:
+            raise ValueError("Per il movimento fino al contatto serve approach_speed > 0.")
         if self.mode == "hold" and not (0.0 < self.hold_time <= 600.0):
             raise ValueError("hold_time deve essere in (0, 600] s.")
         if self.mode == "insert" and self.target_depth is None:
@@ -466,12 +468,15 @@ class ForceTaskController:
         self._enter(Phase.RELEASE, t)
 
     def result(self) -> Dict[str, Any]:
-        return {
+        result = {
             "success": bool(self.success),
             "reason": self.reason,
             "torque_reached": self.torque_reached,
             **self._snapshot,
         }
+        if getattr(self, "contact_position", None) is not None:
+            result["contact_position"] = self.contact_position
+        return result
 
     # -- passo di controllo ----------------------------------------------
 
@@ -547,7 +552,13 @@ class ForceTaskController:
             if force_meas > p.contact_threshold:
                 self.x_contact = x.copy()
                 self.integral = 0.0
-                self._enter(Phase.RAMP, t)
+                if p.mode == "contact":
+                    # si ferma al contatto senza spingere: la forza torna a zero in modo smooth
+                    self.contact_position = [round(float(v), 5) for v in x]
+                    self._begin_release(
+                        t, True, f"contatto a {float((x - self.x_start) @ a) * 1000:.1f} mm dalla partenza")
+                else:
+                    self._enter(Phase.RAMP, t)
             elif travelled > p.max_approach_distance:
                 self._begin_release(
                     t, False, f"nessun contatto entro {p.max_approach_distance * 1000:.0f} mm"

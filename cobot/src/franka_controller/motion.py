@@ -2,6 +2,7 @@
 Controller per il movimento del robot Franka usando pylibfranka.
 """
 
+import time
 import traceback
 import numpy as np
 from typing import Any, List, Optional, Callable, Sequence, Tuple
@@ -10,6 +11,17 @@ import pylibfranka
 from .robot import EMERGENCY_STOP_MESSAGE, EmergencyStop
 from .utils import compute_minimum_jerk_trajectory
 from .fly_path import plan_fly_trajectory
+from .trajectory_timing import (
+    StopAndGoTrajectory,
+    direct_cartesian_duration,
+    direct_joint_duration,
+    split_duration,
+)
+from .braking import (
+    brake_cartesian_pose_control,
+    brake_joint_position_control,
+    brake_joint_velocity_control,
+)
 from .force_control import (
     ForceTaskController,
     ForceTaskFailed,
@@ -223,6 +235,7 @@ def _pose_to_cartesian_command(pose: np.ndarray) -> pylibfranka.CartesianPose:
 class MotionController:
     def __init__(self, franka_robot):
         self.robot = franka_robot
+        self.last_timing: dict = {}
         self.last_force_result: Optional[dict] = None
 
     # ------------------------------------------------------------
@@ -298,7 +311,8 @@ class MotionController:
                 )
             )
 
-            duration = duration_override or (5.0 / speed_factor)
+            duration = duration_override or direct_joint_duration(q_start, target, speed_factor)
+            print(f"[MOTION] Durata {duration:.2f} s (speed factor {speed_factor:g})")
             time_elapsed = 0.0
             iteration = 0
 
@@ -328,11 +342,10 @@ class MotionController:
                 )
 
                 if self.robot.stop_requested:
-                    stop_command = pylibfranka.JointPositions(
-                        q_measured.tolist()
+                    brake_joint_position_control(
+                        active_control, robot_state, period,
+                        pylibfranka.JointPositions,
                     )
-                    stop_command.motion_finished = True
-                    active_control.writeOnce(stop_command)
                     control_finished = True
                     raise EmergencyStop(EMERGENCY_STOP_MESSAGE)
 
@@ -340,11 +353,10 @@ class MotionController:
                     np.any(cartesian_contact)
                     or np.any(cartesian_collision)
                 ):
-                    stop_command = pylibfranka.JointPositions(
-                        q_measured.tolist()
+                    brake_joint_position_control(
+                        active_control, robot_state, period,
+                        pylibfranka.JointPositions, event=True,
                     )
-                    stop_command.motion_finished = True
-                    active_control.writeOnce(stop_command)
                     control_finished = True
 
                     if np.any(cartesian_collision):
@@ -549,6 +561,8 @@ class MotionController:
                         "[MOTION] Arresto fallito: "
                         f"{cleanup_exc}"
                     )
+            # libera il controllo: libfranka lo considera attivo finché l'oggetto è referenziato
+            active_control = None
     # ------------------------------------------------------------
     # Relative joint motion
     # ------------------------------------------------------------
@@ -597,6 +611,7 @@ class MotionController:
         segment_duration: Optional[float] = None,
         precheck: bool = True,
         precheck_limits: Optional[ValidationLimits] = None,
+        total_duration: Optional[float] = None,
     ) -> bool:
         """
         Esegue in sequenza una lista di waypoint articolari (7 valori ciascuno),
@@ -613,6 +628,11 @@ class MotionController:
         vicinanza a singolarità lungo il percorso). Se la validazione fallisce
         o supera il suo budget di tempo viene sollevata
         TrajectoryValidationError e il robot non si muove.
+
+        Con total_duration la durata complessiva viene divisa tra i tratti in
+        proporzione alla distanza nei giunti (allungandoli se serve per i limiti
+        del FR3) e tutti i tratti girano in UN solo controllo libfranka: il robot
+        si ferma comunque a ogni waypoint, ma senza pause tra un tratto e l'altro.
         """
         for waypoint in waypoints:
             self._validate_joint_vector(waypoint, "waypoint")
@@ -620,19 +640,31 @@ class MotionController:
         if tolerance <= 0.0:
             raise ValueError("tolerance deve essere positiva.")
 
+        if total_duration is not None:
+            return self._execute_stop_and_go(
+                waypoints, tolerance, progress_callback, total_duration, precheck, precheck_limits
+            )
+
         if segment_duration is not None and (
             not np.isfinite(segment_duration) or segment_duration <= 0.0
         ):
             raise ValueError("segment_duration deve essere un numero finito positivo.")
 
+        q_now = np.asarray(self.robot.get_state().q_d, dtype=float)
+        if segment_duration is not None:
+            durations = [segment_duration] * len(waypoints)
+        else:
+            previous, durations = q_now, []
+            for waypoint in waypoints:
+                durations.append(direct_joint_duration(previous, waypoint, speed_factor, precheck_limits))
+                previous = np.asarray(waypoint, dtype=float)
+
         if precheck:
             self.robot._ensure_can_command()
-            q_now = np.asarray(self.robot.get_state().q_d, dtype=float)
-            duration_each = segment_duration or (5.0 / speed_factor)
             report = validate_stop_and_go(
                 q_now,
                 waypoints,
-                [duration_each] * len(waypoints),
+                durations,
                 precheck_limits,
             )
             print(
@@ -645,7 +677,7 @@ class MotionController:
         duration_note = (
             f", {segment_duration:.3f} s per waypoint"
             if segment_duration is not None
-            else f", durata legacy {5.0 / speed_factor:.3f} s per waypoint"
+            else f", durata {sum(durations):.2f} s calcolata dalle distanze"
         )
         print(f"[TRAJECTORY] Esecuzione di {len(waypoints)} waypoint{duration_note}")
 
@@ -658,7 +690,7 @@ class MotionController:
                 waypoint,
                 speed_factor=speed_factor,
                 tolerance=tolerance,
-                duration_override=segment_duration,
+                duration_override=durations[index],
                 progress_callback=progress_callback,
             )
             if not success:
@@ -670,6 +702,83 @@ class MotionController:
 
         print("[TRAJECTORY] ✓ Traiettoria completata")
         return True
+
+    def _plan_stop_and_go(self, waypoints, total_duration, limits):
+        q_start = np.asarray(self.robot.get_state().q_d, dtype=float)
+        durations, info = split_duration(q_start, waypoints, total_duration, limits)
+        return StopAndGoTrajectory(q_start, waypoints, durations), info
+
+    def _execute_stop_and_go(self, waypoints, tolerance, progress_callback, total_duration, precheck, precheck_limits):
+        self.robot._ensure_can_command()
+        limits = precheck_limits or ValidationLimits.from_env()
+        trajectory, info = self._plan_stop_and_go(waypoints, total_duration, limits)
+        print(
+            f"[PUNTO-PUNTO] {len(waypoints)} waypoint, durata richiesta {total_duration:.2f} s, "
+            f"effettiva {info['duration']:.2f} s (minimo {info['min_duration']:.2f} s)"
+        )
+        if precheck:
+            times, samples = trajectory.sample(dt=0.02)
+            report = validate_sampled_trajectory(times, samples, limits, "traiettoria punto-punto")
+            print(
+                f"[PUNTO-PUNTO] Pre-check OK in {report['elapsed_ms']} ms | "
+                f"sigma_min={report['min_sigma']:.4f} | "
+                f"vel max={report['max_velocity_ratio'] * 100:.0f}%"
+            )
+        return self._run_continuous(trajectory, tolerance, progress_callback, 'point', extra=info)
+
+    def preview_trajectory(
+        self,
+        waypoints: List[List[float]],
+        fly: bool,
+        speed_factor: float = 0.2,
+        segment_duration: Optional[float] = None,
+        total_duration: Optional[float] = None,
+        blend_radius: float = 0.15,
+        simplify_tolerance: float = 0.0,
+        keep_indices: Sequence[int] = (),
+    ) -> dict:
+        """Durata vera che avrà il movimento (stessa pianificazione dell'esecuzione), senza muovere il robot."""
+        limits = ValidationLimits.from_env()
+        if not fly:
+            if total_duration is None:
+                return {}
+            trajectory, info = self._plan_stop_and_go(waypoints, total_duration, limits)
+            return {**info, "duration": round(trajectory.duration, 3)}
+        trajectory, requested = self._plan_fly(
+            waypoints, speed_factor, segment_duration, total_duration, blend_radius,
+            simplify_tolerance, keep_indices, limits,
+        )
+        summary = trajectory.summary()
+        duration = trajectory.duration
+        return {
+            "duration": round(duration, 3),
+            "requested_duration": requested,
+            "lengthened": bool(requested and duration > requested * 1.001),
+            "limited_by": summary["limited_by"],
+            "num_vertices": len(waypoints) if simplify_tolerance <= 0 else sum(
+                len(part.table) for part in trajectory.parts),
+        }
+
+    def _plan_fly(self, waypoints, speed_factor, segment_duration, total_duration, blend_radius,
+                  simplify_tolerance, keep_indices, limits):
+        q_start = np.asarray(self.robot.get_state().q_d, dtype=float)
+        if total_duration is not None:
+            requested = float(total_duration)
+        elif segment_duration is not None:
+            requested = segment_duration * len(waypoints)
+        else:
+            requested = None
+        trajectory = plan_fly_trajectory(
+            q_start,
+            waypoints,
+            blend_radius=blend_radius,
+            speed_factor=speed_factor,
+            requested_duration=requested,
+            limits=limits,
+            simplify_tolerance=simplify_tolerance,
+            keep_indices=keep_indices,
+        )
+        return trajectory, requested
 
     # ------------------------------------------------------------
     # Fly motion (fly-by / continuous path): nessuno stop nei punti intermedi
@@ -685,6 +794,9 @@ class MotionController:
         blend_radius: float = 0.15,
         precheck: bool = True,
         precheck_limits: Optional[ValidationLimits] = None,
+        total_duration: Optional[float] = None,
+        simplify_tolerance: float = 0.0,
+        keep_indices: Sequence[int] = (),
     ) -> bool:
         """
         Esegue i waypoint articolari come un unico percorso continuo (fly-by):
@@ -706,6 +818,11 @@ class MotionController:
             viene ALLUNGATA, mai accorciata;
           - senza segment_duration speed_factor è la frazione del limite di
             velocità dei giunti usata come velocità di crociera.
+
+        total_duration sostituisce len(waypoints) * segment_duration come durata
+        complessiva. simplify_tolerance (rad) riduce i waypoint ai punti significativi
+        prima di raccordarli (keep_indices: waypoint da non eliminare), perché i punti
+        fitti di MoveIt rendono i raccordi minuscoli e il percorso molto lento.
 
         Con precheck=True (default) il percorso raccordato effettivo, campionato
         nel tempo, viene validato prima di muovere il robot (limiti di giunto,
@@ -729,18 +846,9 @@ class MotionController:
         self.robot._ensure_can_command()
 
         limits = precheck_limits or ValidationLimits.from_env()
-        q_start = np.asarray(self.robot.get_state().q_d, dtype=float)
-        requested_duration = (
-            segment_duration * len(waypoints) if segment_duration is not None else None
-        )
-
-        trajectory = plan_fly_trajectory(
-            q_start,
-            waypoints,
-            blend_radius=blend_radius,
-            speed_factor=speed_factor,
-            requested_duration=requested_duration,
-            limits=limits,
+        trajectory, requested_duration = self._plan_fly(
+            waypoints, speed_factor, segment_duration, total_duration, blend_radius,
+            simplify_tolerance, keep_indices, limits,
         )
         if not trajectory.parts:
             print("[FLY] Il robot è già nella posizione richiesta: nessun movimento.")
@@ -764,21 +872,34 @@ class MotionController:
                 f"vel max={report['max_velocity_ratio'] * 100:.0f}%"
             )
 
-        return self._run_continuous(trajectory, tolerance, progress_callback, 'fly')
+        return self._run_continuous(
+            trajectory, tolerance, progress_callback, 'fly',
+            extra={'requested_duration': requested_duration, 'limited_by': summary['limited_by']},
+        )
 
     def execute_timed(self, trajectory, progress_callback=None):
         self.robot._ensure_can_command()
         limits = ValidationLimits.from_env()
-        trajectory.check_start(self.robot.get_state().q_d)
+        q_d = self.robot.get_state().q_d
+        trajectory.check_start(q_d)
+        trajectory.apply_start_offset(q_d)
         trajectory.check_limits(limits)
         times, samples = trajectory.sample(dt=.01)
         validate_sampled_trajectory(times, samples, limits, 'MoveIt')
-        trajectory.check_start(self.robot.get_state().q_d)
+        q_d = self.robot.get_state().q_d
+        trajectory.check_start(q_d)
+        trajectory.apply_start_offset(q_d)
         return self._run_continuous(trajectory, .04, progress_callback, 'moveit')
 
-    def _run_continuous(self, trajectory, tolerance, progress_callback, mode):
+    def _run_continuous(self, trajectory, tolerance, progress_callback, mode, extra=None):
         target = trajectory.end_point
         total_duration = trajectory.duration
+        label = {'fly': 'FLY', 'moveit': 'MOVEIT', 'point': 'PUNTO-PUNTO'}.get(mode, mode.upper())
+        title = {'fly': 'Fly motion', 'moveit': 'Esecuzione tempi MoveIt',
+                 'point': 'Traiettoria punto-punto'}.get(mode, mode)
+        operation = f"motion/execute_{mode}"
+        started_at = time.monotonic()
+        self.last_timing = {'mode': mode, 'planned_duration': round(total_duration, 3), **(extra or {})}
         active_control = None
         control_finished = False
 
@@ -802,16 +923,14 @@ class MotionController:
                 cartesian_collision = np.asarray(robot_state.cartesian_collision, dtype=bool)
 
                 if self.robot.stop_requested:
-                    stop_command = pylibfranka.JointPositions(q_measured.tolist())
-                    stop_command.motion_finished = True
-                    active_control.writeOnce(stop_command)
+                    brake_joint_position_control(
+                        active_control, robot_state, period, pylibfranka.JointPositions)
                     control_finished = True
                     raise EmergencyStop(EMERGENCY_STOP_MESSAGE)
 
                 if np.any(cartesian_contact) or np.any(cartesian_collision):
-                    stop_command = pylibfranka.JointPositions(q_measured.tolist())
-                    stop_command.motion_finished = True
-                    active_control.writeOnce(stop_command)
+                    brake_joint_position_control(
+                        active_control, robot_state, period, pylibfranka.JointPositions, event=True)
                     control_finished = True
                     if np.any(cartesian_collision):
                         raise RuntimeError("Collisione cartesiana rilevata.")
@@ -829,7 +948,7 @@ class MotionController:
                 if iteration % 100 == 0:
                     max_error = float(np.max(np.abs(q_command - q_measured)))
                     print(
-                        f"[FLY] {progress * 100:5.1f}% | "
+                        f"[{label}] {progress * 100:5.1f}% | "
                         f"errore max comando-misura: {max_error:.5f} rad"
                     )
 
@@ -864,7 +983,12 @@ class MotionController:
 
             q_final = np.asarray(self.robot.get_state().q, dtype=float)
             final_error = float(np.max(np.abs(target - q_final)))
-            print(f"[FLY] Errore massimo finale: {final_error:.6f} rad")
+            self.last_timing['executed_duration'] = round(time.monotonic() - started_at, 3)
+            print(
+                f"[{label}] Durata pianificata {total_duration:.2f} s, eseguita "
+                f"{self.last_timing['executed_duration']:.2f} s"
+            )
+            print(f"[{label}] Errore massimo finale: {final_error:.6f} rad")
             if final_error > tolerance:
                 raise RuntimeError(
                     "Tolleranza non rispettata: "
@@ -872,36 +996,36 @@ class MotionController:
                 )
 
             self.robot.mode = self.robot.mode.__class__.READY
-            print("✓ Fly motion completata")
+            print(f"✓ {title} completata")
             return True
 
         except pylibfranka.ControlException as exc:
             error = self.robot._enter_error_locked(
-                operation="motion/execute_trajectory_fly (ControlException)",
+                operation=f"{operation} (ControlException)",
                 exception=exc,
                 recoverable=False,
             )
-            print(f"✗ ControlException durante la fly motion: {error.message}")
+            print(f"✗ ControlException durante {title}: {error.message}")
             traceback.print_exc()
             return False
 
         except RuntimeError as exc:
             error = self.robot._enter_error_locked(
-                operation="motion/execute_trajectory_fly (RuntimeError)",
+                operation=f"{operation} (RuntimeError)",
                 exception=exc,
                 recoverable=False,
             )
-            print(f"✗ Fly motion interrotta: {error.message}")
+            print(f"✗ {title} interrotta: {error.message}")
             traceback.print_exc()
             return False
 
         except Exception as exc:
             error = self.robot._enter_error_locked(
-                operation="motion/execute_trajectory_fly (Exception)",
+                operation=f"{operation} (Exception)",
                 exception=exc,
                 recoverable=True,
             )
-            print(f"✗ Errore durante la fly motion: {error.message}")
+            print(f"✗ Errore durante {title}: {error.message}")
             traceback.print_exc()
             return False
 
@@ -910,7 +1034,9 @@ class MotionController:
                 try:
                     self.robot.robot.stop()
                 except Exception as cleanup_exc:
-                    print(f"[FLY] Arresto fallito: {cleanup_exc}")
+                    print(f"[{label}] Arresto fallito: {cleanup_exc}")
+            # libera il controllo: libfranka lo considera attivo finché l'oggetto è referenziato
+            active_control = None
 
     # ------------------------------------------------------------
     # Cartesian placeholder
@@ -1131,8 +1257,10 @@ class MotionController:
                 f"({np.rad2deg(initial_orientation_distance):.3f}°)"
             )
 
-            # Mantiene la stessa legge temporale del metodo originale.
-            trajectory_duration = 5.0 / speed_factor
+            # Durata da distanza, rotazione e velocità di riferimento (non più 5 / speed_factor).
+            trajectory_duration = direct_cartesian_duration(
+                initial_position_distance, initial_orientation_distance, speed_factor
+            )
 
             maximum_duration = (
                 trajectory_duration + settling_timeout
@@ -1243,13 +1371,10 @@ class MotionController:
                 )
 
                 if self.robot.stop_requested:
-                    stop_command = _pose_to_cartesian_command(
-                        last_command_pose
+                    brake_cartesian_pose_control(
+                        active_control, robot_state, delta_time,
+                        last_command_pose, _pose_to_cartesian_command,
                     )
-
-                    stop_command.motion_finished = True
-
-                    active_control.writeOnce(stop_command)
                     control_finished = True
 
                     raise EmergencyStop(EMERGENCY_STOP_MESSAGE)
@@ -1257,13 +1382,11 @@ class MotionController:
                 if np.any(cartesian_collision):
                     collision_detected = True
 
-                    stop_command = _pose_to_cartesian_command(
-                        last_command_pose
+                    brake_cartesian_pose_control(
+                        active_control, robot_state, delta_time,
+                        last_command_pose, _pose_to_cartesian_command,
+                        event=True,
                     )
-
-                    stop_command.motion_finished = True
-
-                    active_control.writeOnce(stop_command)
                     control_finished = True
 
                     raise RuntimeError(
@@ -1274,13 +1397,11 @@ class MotionController:
                 if np.any(cartesian_contact):
                     contact_detected = True
 
-                    stop_command = _pose_to_cartesian_command(
-                        last_command_pose
+                    brake_cartesian_pose_control(
+                        active_control, robot_state, delta_time,
+                        last_command_pose, _pose_to_cartesian_command,
+                        event=True,
                     )
-
-                    stop_command.motion_finished = True
-
-                    active_control.writeOnce(stop_command)
                     control_finished = True
 
                     raise RuntimeError(
@@ -1929,6 +2050,8 @@ class MotionController:
                         "[MOTION] Arresto del controllo "
                         f"fallito: {cleanup_exc}"
                     )
+            # libera il controllo: libfranka lo considera attivo finché l'oggetto è referenziato
+            active_control = None
     def move_cartesian_relative(
         self,
         dx: float = 0.0,
@@ -2404,6 +2527,8 @@ class MotionController:
                         "[IMPEDANCE] Arresto fallito: "
                         f"{cleanup_exc}"
                     )
+            # libera il controllo: libfranka lo considera attivo finché l'oggetto è referenziato
+            active_control = None
 
     # ------------------------------------------------------------
     # Force control: spinta con forza controllata, inserimento, avvitamento
@@ -2615,6 +2740,8 @@ class MotionController:
                     self.robot.set_collision_behavior(allow_locked=True)
                 except Exception as cleanup_exc:
                     print(f"[FORCE] Ripristino soglie di collisione fallito: {cleanup_exc}")
+            # libera il controllo: libfranka lo considera attivo finché l'oggetto è referenziato
+            active_control = None
 
     def run_screw_passes(
         self,
@@ -2741,9 +2868,9 @@ class MotionController:
 
             print(f"Controllo impedenza verso: {np.round(target_positions, 3).tolist()}")
 
-            speed_factor = min(0.5, 5.0 / duration)
             return self.move_to_joint_positions(
-                target_positions, speed_factor=speed_factor, progress_callback=progress_callback
+                target_positions, speed_factor=min(0.5, 5.0 / duration),
+                progress_callback=progress_callback, duration_override=duration,
             )
 
         except Exception as e:
@@ -2768,7 +2895,9 @@ class MotionController:
         self.robot._ensure_can_command()
 
         active_control = None
+        control_finished = False
         q_last: Optional[np.ndarray] = None
+        dq_last = [0.0] * 7
 
         try:
             self._validate_duration(duration)
@@ -2789,12 +2918,16 @@ class MotionController:
                 robot_state, delta_time = active_control.readOnce()
                 q_last = np.array(robot_state.q)
                 if self.robot.stop_requested:
+                    brake_joint_velocity_control(
+                        active_control, dq_last, delta_time, pylibfranka.JointVelocities)
+                    control_finished = True
                     raise EmergencyStop(EMERGENCY_STOP_MESSAGE)
                 dt = delta_time.to_sec()
                 time_elapsed += dt
 
                 dq = velocity_callback(robot_state, dt)
                 self._validate_joint_vector(dq, "dq")
+                dq_last = list(dq)
 
                 velocity_cmd = pylibfranka.JointVelocities(dq)
 
@@ -2817,6 +2950,7 @@ class MotionController:
 
                 active_control.writeOnce(velocity_cmd)
 
+            control_finished = True
             self.robot.mode = self.robot.mode.__class__.READY
             print("✓ Controllo velocità completato")
             return True
@@ -2832,7 +2966,7 @@ class MotionController:
             return False
 
         finally:
-            if active_control is not None:
+            if active_control is not None and not control_finished:
                 try:
                     if q_last is None:
                         q_last = np.array(self.robot.get_state().q)
@@ -2845,6 +2979,8 @@ class MotionController:
                     self.robot.robot.stop()
                 except Exception as cleanup_exc:
                     print(f"[MOTION] Robot.stop() failed during velocity cleanup: {cleanup_exc}")
+            # libera il controllo: libfranka lo considera attivo finché l'oggetto è referenziato
+            active_control = None
 
     # ------------------------------------------------------------
     # Home

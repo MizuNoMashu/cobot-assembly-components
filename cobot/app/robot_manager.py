@@ -10,6 +10,7 @@ import inspect
 import os
 import itertools
 import secrets
+import time
 import traceback
 from collections import deque
 from contextlib import contextmanager
@@ -29,7 +30,11 @@ from flask import g, has_app_context
 
 from app.session_manager import SessionManager
 from franka_controller import FrankaRobot
+from franka_controller.diagnostics import classify_failure, describe_errors, explain, is_connection_error
 from franka_controller.robot import EMERGENCY_STOP_MESSAGE, EmergencyStop
+from franka_controller.trajectory_validation import TrajectoryValidationError
+
+HEALTH_CHECK_INTERVAL = float(os.getenv("COBOT_HEALTH_INTERVAL", "5"))
 
 
 class RobotManager:
@@ -56,6 +61,7 @@ class RobotManager:
         self._last_operation: dict = {}
         self._cached_state: dict = {}
         self._socketio = None
+        self._last_health_check = float("-inf")
         self.event_log: deque = deque(maxlen=int(os.getenv("COBOT_EVENT_LOG_SIZE", "2000")))
         self._event_seq = itertools.count(1)
         self.sessions = SessionManager(
@@ -98,10 +104,52 @@ class RobotManager:
     def is_busy(self) -> bool:
         return self._operation_lock.locked()
 
+    def busy_message(self) -> str:
+        """Testo per i 409: dice cosa sta facendo il robot invece di sembrare un blocco."""
+        operation = self._current_operation or "un'operazione"
+        progress = self._cached_state.get("progress")
+        suffix = f", {progress:.0f}% completato" if isinstance(progress, (int, float)) else ""
+        return (f"Robot occupato: movimento in corso ({operation}{suffix}). "
+                "Attendere la fine oppure premere STOP.")
+
+    def refresh_health(self, force: bool = False) -> None:
+        """
+        Accorge della connessione caduta anche quando il robot è fermo.
+
+        Con il robot a riposo legge lo stato (al più ogni HEALTH_CHECK_INTERVAL s):
+        se la lettura fallisce per un errore di rete, `connection_lost` diventa vero e la
+        UI può proporre Disconnect/Connect invece di mostrare un robot "connesso".
+        """
+        robot = self.robot
+        now = time.monotonic()
+        if robot is None or robot.mode.value == "disconnected" or not hasattr(robot, "robot"):
+            return
+        if not force and now - self._last_health_check < HEALTH_CHECK_INTERVAL:
+            return
+        if not self._operation_lock.acquire(blocking=False):
+            return  # in movimento: il robot è chiaramente raggiungibile
+        try:
+            self._last_health_check = now
+            try:
+                robot.robot.read_once()
+            except Exception as exc:  # noqa: BLE001
+                if is_connection_error(str(exc)):
+                    robot.connection_lost = True
+                    robot.connection_error = str(exc)
+            else:
+                if robot.connection_lost and robot.mode.value != "error_locked":
+                    robot.connection_lost = False
+                    robot.connection_error = None
+        finally:
+            self._operation_lock.release()
+
     def status_dict(self) -> dict:
+        self.refresh_health()
         busy = self.is_busy
         progress = self._cached_state.get("progress") if busy else None
         return {
+            "connection_lost": bool(getattr(self.robot, "connection_lost", False)),
+            "connection_error": getattr(self.robot, "connection_error", None),
             "connected": self.is_connected,
             "busy": busy,
             "mode": self.robot.mode.value if self.is_connected else (
@@ -139,19 +187,30 @@ class RobotManager:
                     "Il robot deve essere READY e senza stop richiesto prima di cedere la FCI."
                 )
 
+            joint_positions = None
+            try:
+                joint_positions = [float(value) for value in robot.get_state().q]
+            except Exception as exc:  # noqa: BLE001
+                print(f"[RobotManager] Posizione dei giunti non leggibile prima della cessione FCI: {exc}")
+            gripper = robot.gripper
             lease = {
                 "id": lease_id,
                 "robot_ip": robot.robot_ip,
                 "enforce_realtime": robot.enforce_realtime,
+                # il gripper non va fermato e il suo homing non va perso a ogni Plan
+                "gripper_homed": bool(getattr(gripper, "is_homed", False)),
             }
-            robot.close()
+            robot.close(stop_gripper=False)
             self.robot = None
             self._moveit_lease = lease
-            return {
+            response = {
                 "lease_id": lease["id"],
                 "status": "delegated_to_moveit",
                 "robot_ip": lease["robot_ip"],
             }
+            if joint_positions is not None:
+                response["joint_positions"] = joint_positions
+            return response
 
     def release_moveit_lease(self, lease_id: str) -> dict[str, str]:
         with self._ownership_lock:
@@ -164,6 +223,7 @@ class RobotManager:
             robot = FrankaRobot(
                 robot_ip=lease["robot_ip"],
                 enforce_realtime=lease["enforce_realtime"],
+                gripper_homed=lease.get("gripper_homed", False),
             )
             self.robot = robot
             self._moveit_lease = None
@@ -198,11 +258,15 @@ class RobotManager:
             if self._moveit_lease is not None:
                 raise RuntimeError("FCI ceduta a MoveIt per il task corrente.")
             if self.is_busy:
-                raise RuntimeError("Robot occupato.")
+                raise RuntimeError(self.busy_message())
             robot = self.robot
             if robot is None:
                 raise RuntimeError("Robot non connesso.")
-            robot.close()
+            try:
+                robot.close()
+            except Exception as exc:  # noqa: BLE001
+                # connessione persa: si libera comunque, altrimenti non si può più riconnettere
+                print(f"[RobotManager] Chiusura del robot non riuscita: {exc}")
             self.robot = None
 
     def automatic_error_recovery(self) -> dict[str, Any]:
@@ -213,10 +277,18 @@ class RobotManager:
             if robot is None:
                 raise RuntimeError("Robot non connesso.")
             if not self._operation_lock.acquire(blocking=False):
-                raise RuntimeError("Robot occupato.")
+                raise RuntimeError(self.busy_message())
             try:
                 success = robot.automatic_error_recovery()
-                return {"success": success, "mode": robot.mode.value}
+                result = {"success": success, "mode": robot.mode.value}
+                if not success:
+                    error = robot.last_error
+                    result["error"] = error.message if error is not None else "Recovery non riuscito."
+                    result["connection_lost"] = robot.connection_lost
+                    if robot.connection_lost:
+                        result["error"] += (" La connessione al robot risulta caduta: "
+                                            "usare Disconnect e poi Connect.")
+                return result
             finally:
                 self._operation_lock.release()
 
@@ -239,6 +311,62 @@ class RobotManager:
     def _progress_callback(self, data: dict) -> None:
         self._cached_state = data
         self._emit("motion_progress", data)
+
+    # ------------------------------------------------------------------
+    # Esito delle operazioni fallite
+    # ------------------------------------------------------------------
+
+    def _desk_snapshot(self) -> Optional[dict]:
+        desk = getattr(self, "desk", None)
+        if desk is None:
+            return None
+        snapshot = {}
+        for key, path in (("arm_warnings", "/api/arm/warnings"), ("safety_recovery", "/api/safety/recovery")):
+            try:
+                value = desk._request(method="GET", path=path, operation=key, http_timeout=3.0)
+            except Exception:  # noqa: BLE001
+                continue
+            if value:
+                snapshot[key] = value
+        return snapshot or None
+
+    def _timing(self) -> Optional[dict]:
+        """Durata pianificata ed eseguita dell'ultimo movimento continuo (per confrontarle)."""
+        motion = getattr(self.robot, "motion", None)
+        timing = getattr(motion, "last_timing", None)
+        return dict(timing) if timing else None
+
+    def failure_info(self, errors_before: int, exc: Optional[BaseException] = None) -> dict:
+        """
+        Descrive perché un'operazione è fallita: messaggio, codice per la UI e diagnostica.
+
+        Va chiamata dopo la chiusura del controllo, così lo stato del robot è leggibile.
+        """
+        robot = self.robot
+        message = None
+        emergency = limits = False
+        if exc is not None:
+            message = str(exc)
+            emergency = isinstance(exc, EmergencyStop)
+            limits = isinstance(exc, TrajectoryValidationError)
+        elif len(getattr(robot, "errors", ())) > errors_before:
+            error = robot.errors[-1]
+            message = error.message
+            emergency = error.error_type.value == "emergency_stop"
+        read = getattr(robot, "read_diagnostics", None)
+        diagnostics = read() if read is not None and not (limits or emergency) else {}
+        code = classify_failure(message, diagnostics, limits_rejected=limits, emergency_stop=emergency)
+        has_errors = bool(diagnostics.get("current_errors") or diagnostics.get("last_motion_errors"))
+        if code in ("safety_rule", "reflex"):
+            desk = self._desk_snapshot()
+            if desk:
+                diagnostics["desk"] = desk
+        shown = diagnostics if (has_errors or code in ("safety_rule", "reflex", "connection_lost")) else {}
+        return {
+            "error": explain(message, shown, code),
+            "error_code": code,
+            "diagnostics": diagnostics or None,
+        }
 
     # ------------------------------------------------------------------
     # Async motion runner
@@ -288,6 +416,11 @@ class RobotManager:
 
         self.log_event("op_started", {"operation": operation_name, "session_id": session_id})
 
+        errors_before = len(getattr(self.robot, "errors", ()))
+        motion = getattr(self.robot, "motion", None)
+        if motion is not None and hasattr(motion, "last_timing"):
+            motion.last_timing = {}
+
         def _run():
             try:
                 print(
@@ -295,11 +428,15 @@ class RobotManager:
                     f"kwargs={list(injected_kwargs.keys())}"
                 )
                 result = func(*args, **injected_kwargs)
+                failure = {} if result else self.failure_info(errors_before)
                 self._last_operation = {
                     "operation": operation_name,
                     "success": bool(result),
                     "completed_at": datetime.now(timezone.utc).isoformat(),
-                    "error": None if result else "Operazione terminata con esito negativo.",
+                    "error": None if result else failure["error"],
+                    "error_code": failure.get("error_code"),
+                    "diagnostics": failure.get("diagnostics"),
+                    "timing": self._timing(),
                 }
                 self.log_event("op_finished", {
                     "operation": operation_name, "session_id": session_id,
@@ -311,18 +448,24 @@ class RobotManager:
             except Exception as exc:
                 error_info = traceback.format_exc()
                 print(f"[RobotManager] Async task failed: {exc!r}\n{error_info}")
+                failure = self.failure_info(errors_before, exc)
                 self._last_operation = {
                     "operation": operation_name,
                     "success": False,
                     "completed_at": datetime.now(timezone.utc).isoformat(),
-                    "error": str(exc),
+                    "error": failure["error"],
+                    "error_code": failure["error_code"],
+                    "diagnostics": failure["diagnostics"],
+                    "timing": self._timing(),
                 }
                 self.log_event("op_finished", {
                     "operation": operation_name, "session_id": session_id,
-                    "success": False, "error": str(exc),
+                    "success": False, "error": failure["error"],
+                    "error_code": failure["error_code"],
                 })
-                self._emit("motion_error", {"error": str(exc), "traceback": error_info}, room=room)
-                self.sessions.mark_failed(session_id, str(exc))
+                self._emit("motion_error", {"error": failure["error"], "error_code": failure["error_code"],
+                                            "traceback": error_info}, room=room)
+                self.sessions.mark_failed(session_id, failure["error"])
             finally:
                 self._apply_emergency_stop()
                 self._cached_state = {}
@@ -395,6 +538,7 @@ class RobotManager:
         last["emergency_stop"] = True
         if not last.get("success"):
             last["error"] = EMERGENCY_STOP_MESSAGE
+            last["error_code"] = "emergency_stop"
         self._last_operation = last
         self._emit("emergency_stop", {
             "operation": last.get("operation"),

@@ -6,15 +6,21 @@ from app.robot_manager import RobotManager
 
 
 class FakeRobot:
-    def __init__(self, robot_ip, enforce_realtime=True):
+    def __init__(self, robot_ip, enforce_realtime=True, gripper_homed=False):
         self.robot_ip = robot_ip
         self.enforce_realtime = enforce_realtime
         self.mode = type("Mode", (), {"value": "ready"})()
         self.stop_requested = False
         self.closed = False
+        self.gripper = type("Gripper", (), {"is_homed": gripper_homed})()
+        self.close_args = None
 
-    def close(self):
+    def get_state(self):
+        return type("State", (), {"q": [0.1] * 7})()
+
+    def close(self, stop_gripper=True):
         self.closed = True
+        self.close_args = stop_gripper
 
 
 def test_moveit_lease_releases_and_restores_robot(monkeypatch):

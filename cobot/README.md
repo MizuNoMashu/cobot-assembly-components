@@ -495,3 +495,48 @@ Se l'obiettivo non è raggiunto la forza viene riportata a zero in modo ordinato
 
 **Da tarare sul robot reale** (non provato su hardware, solo simulato): guadagni (`kp_force`, `ki_force`, `lateral_stiffness`, `rotational_stiffness`, e la coppia sul giunto 7 nello schema `wrist_rotation`, mai provata su hardware), soglie di collisione dei giunti (`collision_thresholds()`), il formato di `Model.zero_jacobian` (gestito sia come 42 valori column-major sia come array 6×7). Iniziare con forze basse (3–5 N), `approach_speed` 0.005 m/s e l'arresto di emergenza a portata di mano.
 
+
+## Movimenti, durate e diagnostica (aggiornamento del 18/12/2026)
+
+**STOP morbido.** Lo STOP software (e contatto/collisione) non comanda più la posizione misurata:
+il comando continua dallo stato desiderato (q_d, dq_d, ddq_d) e porta velocità e accelerazione a
+zero con un polinomio di quinto grado in 0,2–1,5 s (`franka_controller/braking.py`). Evita
+`joint_motion_generator_velocity_discontinuity` / `acceleration_discontinuity`. Il robot resta in
+ERROR_LOCKED fino al recovery.
+
+**Controllo libfranka rilasciato.** `RobotError` non conserva più l'eccezione (il suo traceback teneva
+vivo l'`ActiveControl` e il movimento successivo falliva con "Cannot perform this operation while
+another control or read operation is running"); ogni loop di controllo lo libera nel `finally`.
+
+**Durate.**
+- Movimenti diretti: la durata si calcola da distanza e velocità massima (`trajectory_timing.py`),
+  non più `5 / speed_factor`. Cartesiano: `COBOT_CART_MAX_SPEED` (m/s, default 1.0) e
+  `COBOT_CART_MAX_ROT_SPEED` (rad/s, default 1.5).
+- `POST /api/motion/execute-trajectory` e `/execute-trajectory-fly` accettano `total_duration` (s):
+  divisa tra i tratti in proporzione alla distanza nei giunti e allungata se serve per i limiti del
+  FR3. Il punto-punto con `total_duration` gira in un solo controllo libfranka.
+- Solo Fly: `simplify_tolerance` (rad) riduce i waypoint ai punti significativi (i punti fitti di
+  MoveIt rendevano i raccordi minuscoli: 15 s richiesti diventavano 100–200 s); `keep_indices` elenca i
+  waypoint da non eliminare (confini tra blocchi raccordati).
+- La risposta 202 porta `duration` (vera), `requested_duration`, `lengthened`, `limited_by` e un
+  `warning` se la durata richiesta non è realizzabile.
+
+**"Tempi MoveIt".** `check_limits` indica giunto, istante e valore oltre il limite e salva la traiettoria
+rifiutata in `COBOT_REJECTED_DIR` (default `/tmp/cobot_rejected`, ultime 20); rifiuta solo se il limite
+è superato davvero (non più per la stima pessimistica sui punti di controllo). L'inizio del piano deve
+coincidere con q_d entro 0,005 rad e la partenza viene raccordata alla posizione reale.
+
+**Esito delle operazioni.** `last_operation` contiene `error` (con la diagnostica), `error_code`
+(`limits_rejected`, `safety_rule`, `reflex`, `collision`, `connection_lost`, `emergency_stop`),
+`diagnostics` (`robot_mode`, `current_errors`, `last_motion_errors`, stato Desk se collegato) e `timing`
+(durata pianificata ed eseguita). `/api/robot/status` espone `connection_lost`; i 409 dicono quale
+movimento è in corso e a che punto è.
+
+**Gripper e cessione FCI.** La cessione della FCI a MoveIt non ferma più il gripper e ne conserva lo
+stato di homing (che viene anche riletto dal gripper alla connessione). `grasp` non esegue mai
+l'homing da solo: risponde 409 `gripper_not_homed`. `/api/robot/moveit-lease/acquire` restituisce
+`joint_positions` (usate da MoveIt per riconoscere gli stati reali del robot). La disconnessione libera
+sempre robot e gripper, anche con la connessione caduta.
+
+**Muovi fino al contatto.** `POST /api/motion-force/contact` (`force` default 5 N, `approach_speed`,
+`max_approach_distance`): avanza lungo l'asse z del tool e si ferma al contatto senza spingere.

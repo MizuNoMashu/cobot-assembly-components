@@ -126,7 +126,7 @@ class FakeHardware:
 
 
 class DummyGripper:
-    def __init__(self, *_):
+    def __init__(self, *_, **__):
         self.calls = []
 
     def stop(self):
@@ -171,6 +171,52 @@ def test_joint_motion_stops_at_next_cycle_and_stays_locked(franka):
     assert control.written[-1].motion_finished is True
     assert control.written[-1].values == [0.0] * 7  # tiene la posizione misurata
     assert franka.hw.stop_calls == 0  # il controllo è già chiuso col comando finale
+    assert_locked_by_stop(franka)
+
+
+def test_stop_while_moving_brakes_smoothly_instead_of_jumping(franka):
+    """Bug 2: comandare la posizione misurata con velocità residua dava velocity_discontinuity."""
+
+    class MovingControl(FakeControl):
+        def __init__(self, hw):
+            super().__init__(hw)
+            self.last = np.zeros(7)
+            self.velocity = np.full(7, 0.1)
+
+        def readOnce(self):
+            state, period = super().readOnce()
+            state.q_d = self.last.copy()
+            state.q = self.last.copy()
+            state.dq_d = self.velocity.copy()
+            state.dq = self.velocity.copy()
+            state.ddq_d = np.zeros(7)
+            return state, period
+
+        def writeOnce(self, command):
+            super().writeOnce(command)
+            self.last = np.asarray(command.values, dtype=float)
+
+    created = []
+
+    def make_control(*_):
+        created.append(MovingControl(franka.hw))
+        return created[-1]
+
+    franka.hw.start_joint_position_control = make_control
+
+    ok = franka.motion.move_to_joint_positions([0.1] * 7, speed_factor=1.0)
+
+    control = created[0]
+    values = np.array([c.values for c in control.written])
+    speeds = np.diff(np.vstack([np.zeros(7), values]), axis=0) / 0.001
+    assert ok is False
+    assert control.written[-1].motion_finished is True
+    assert not any(c.motion_finished for c in control.written[:-1])
+    assert len(control.written) > 100  # frenata di qualche decimo di secondo, non un colpo secco
+    braking = speeds[franka.hw.stop_at - 1:, 0]  # dal ciclo dello stop in poi
+    assert braking[0] == pytest.approx(0.1, abs=0.01)  # riparte dalla velocità che aveva
+    assert np.max(np.abs(np.diff(braking))) < 0.01  # nessun salto di velocità
+    assert abs(braking[-1]) < 0.02  # fermo alla fine
     assert_locked_by_stop(franka)
 
 

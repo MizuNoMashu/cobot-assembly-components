@@ -43,6 +43,27 @@ _MAX_REPORTED_VIOLATIONS = 8
 _SVD_CHUNK = 256
 
 
+def save_rejected_trajectory(kind: str, payload: Dict[str, Any], keep: int = 20) -> Optional[str]:
+    """Salva una traiettoria rifiutata in COBOT_REJECTED_DIR (default /tmp/cobot_rejected) per analizzarla."""
+    import json
+
+    directory = os.environ.get("COBOT_REJECTED_DIR", "/tmp/cobot_rejected")
+    try:
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, f"{kind}_{time.strftime('%Y%m%d_%H%M%S')}_{int(time.time() * 1000) % 1000:03d}.json")
+        with open(path, "w") as handle:
+            json.dump(payload, handle)
+        files = sorted(
+            (os.path.join(directory, name) for name in os.listdir(directory) if name.endswith(".json")),
+            key=os.path.getmtime,
+        )
+        for old in files[:-keep]:
+            os.remove(old)
+        return path
+    except OSError:
+        return None
+
+
 class TrajectoryValidationError(ValueError):
     """Traiettoria rifiutata dal controllo pre-esecuzione."""
 

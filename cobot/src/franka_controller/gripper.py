@@ -38,6 +38,17 @@ class GripperError:
     timestamp: datetime
     recoverable: bool
     original_exception: Optional[Exception] = None
+    exception_type: str = ""
+
+
+class GripperNotHomed(RuntimeError):
+    """Comando rifiutato: il gripper non risulta inizializzato (homing)."""
+
+
+# Sotto questa apertura massima letta dal gripper si considera che non abbia fatto l'homing.
+_HOMED_MIN_MAX_WIDTH = 0.01
+
+
 class GripperController:
     """
     Controller per gestire il gripper del robot Franka con pylibfranka.
@@ -48,10 +59,11 @@ class GripperController:
     - blocco dei comandi in caso di errore critico.
     """
 
-    def __init__(self, robot_ip: str):
+    def __init__(self, robot_ip: str, assume_homed: bool = False):
         self.robot_ip = robot_ip
         self._gripper: Optional[pylibfranka.Gripper] = None
         self._is_homed = False
+        self._assume_homed = assume_homed
 
         self.mode: GripperMode = GripperMode.DISCONNECTED
         self.errors: List[GripperError] = []
@@ -68,6 +80,8 @@ class GripperController:
             self._gripper = pylibfranka.Gripper(self.robot_ip)
             self.mode = GripperMode.READY
             print("✓ Connesso al gripper Franka")
+            # L'homing vive nel gripper, non nella connessione: lo si conserva o lo si rilegge.
+            self._is_homed = self._assume_homed or self._homed_on_device()
 
         except Exception as e:
             error = self._enter_error_locked(
@@ -80,6 +94,17 @@ class GripperController:
                 f"[{error.error_type.value}] Impossibile connettersi al gripper: "
                 f"{error.message}"
             ) from e
+
+    def _homed_on_device(self) -> bool:
+        try:
+            max_width = float(getattr(self._gripper.read_once(), "max_width", 0.0))
+        except Exception:  # noqa: BLE001
+            return False
+        return max_width > _HOMED_MIN_MAX_WIDTH
+
+    @property
+    def is_homed(self) -> bool:
+        return self._is_homed
 
     @property
     def gripper(self) -> pylibfranka.Gripper:
@@ -126,7 +151,7 @@ class GripperController:
             message=str(exception),
             timestamp=datetime.datetime.now(),
             recoverable=recoverable,
-            original_exception=exception,
+            exception_type=type(exception).__name__,
         )
 
         self.errors.append(error)
@@ -304,6 +329,12 @@ class GripperController:
         epsilon_outer: float = 0.005,
     ) -> bool:
         self._ensure_can_command()
+        if not self._is_homed:
+            # con le dita già attorno all'oggetto l'homing percorrerebbe tutta la corsa
+            raise GripperNotHomed(
+                "Gripper non inizializzato: eseguire prima l'homing (Gripper · Homing) "
+                "con le dita libere, poi ripetere la presa."
+            )
 
         try:
             self._validate_width(width)
@@ -312,11 +343,6 @@ class GripperController:
 
             if epsilon_inner < 0.0 or epsilon_outer < 0.0:
                 raise ValueError("epsilon_inner ed epsilon_outer devono essere >= 0.")
-
-            if not self._is_homed:
-                print("⚠ Gripper non inizializzato. Esecuzione homing...")
-                if not self.homing():
-                    return False
 
             self.mode = GripperMode.RUNNING
 
@@ -378,12 +404,22 @@ class GripperController:
             print(f"✗ Errore durante l'arresto: {error.message}")
             return False
 
-    def close(self) -> None:
-        """Stop the gripper and release its libfranka connection."""
+    def release_connection(self, stop: bool = True) -> None:
+        """
+        Rilascia la connessione libfranka del gripper e non solleva mai.
+
+        stop=False non invia lo stop (cessione della FCI: la presa non deve allentarsi).
+        Se lo stop fallisce, ad esempio perché la connessione è caduta, la connessione
+        viene liberata comunque, altrimenti non sarebbe più possibile riconnettersi.
+        """
         if self._gripper is None:
             return
-        if not self.stop():
-            raise RuntimeError("Impossibile fermare il gripper prima della disconnessione.")
+        if stop:
+            try:
+                self.gripper.stop()
+            except Exception as exc:  # noqa: BLE001
+                print(f"✗ Stop del gripper non riuscito prima della disconnessione: {exc}")
+                self._collect_error(operation="close/stop", exception=exc, recoverable=False)
         self._gripper = None
         self.mode = GripperMode.DISCONNECTED
 

@@ -26,8 +26,14 @@ manager = RobotManager()
 
 
 def _busy():
+    status = manager.status_dict()
     return jsonify(
-        {"error": "robot occupato, attendere il completamento dell'operazione corrente"}
+        {
+            "error": manager.busy_message(),
+            "error_code": "busy",
+            "current_operation": status["current_operation"],
+            "progress": status["progress"],
+        }
     ), 409
 
 
@@ -74,6 +80,45 @@ def _parse_trajectory_body(body):
         return None, (jsonify({"error": f"Parametri traiettoria non validi: {exc}"}), 400)
 
     return (waypoints, speed_factor, tolerance, segment_duration), None
+
+
+def _parse_duration_options(body, fly):
+    """total_duration, simplify_tolerance e keep_indices (opzionali) di una traiettoria."""
+    total = body.get("total_duration")
+    if total is not None:
+        total = float(total)
+        if not math.isfinite(total) or total <= 0.0:
+            raise ValueError("total_duration deve essere un numero finito positivo")
+    simplify = float(body.get("simplify_tolerance", 0.0) or 0.0)
+    if not math.isfinite(simplify) or simplify < 0.0:
+        raise ValueError("simplify_tolerance deve essere un numero finito >= 0")
+    keep = body.get("keep_indices") or []
+    if not isinstance(keep, list) or not all(isinstance(i, int) and not isinstance(i, bool) for i in keep):
+        raise ValueError("keep_indices deve essere una lista di indici interi")
+    return total, (simplify if fly else 0.0), keep
+
+
+def _preview_trajectory(waypoints, fly, speed_factor, segment_duration, total, blend_radius=0.15,
+                        simplify=0.0, keep=()):
+    """Durata vera del movimento calcolata prima di muoverlo (stessa pianificazione dell'esecuzione)."""
+    try:
+        return manager.robot.motion.preview_trajectory(
+            waypoints, fly, speed_factor=speed_factor, segment_duration=segment_duration,
+            total_duration=total, blend_radius=blend_radius, simplify_tolerance=simplify,
+            keep_indices=keep,
+        )
+    except Exception as exc:  # noqa: BLE001
+        # l'anteprima non deve impedire il movimento: l'eventuale rifiuto vero arriva dal pre-check
+        return {"preview_error": str(exc)}
+
+
+def _duration_warning(preview):
+    if preview.get("lengthened"):
+        limited = preview.get("limited_by")
+        limited = f" (limite: {', '.join(sorted(set(limited)))})" if limited else ""
+        return (f"Durata richiesta {preview['requested_duration']:.1f} s non realizzabile con i limiti "
+                f"del FR3: il movimento durerà {preview['duration']:.1f} s{limited}.")
+    return None
 
 
 # ------------------------------------------------------------------
@@ -866,25 +911,34 @@ def execute_trajectory():
     if error is not None:
         return error
     waypoints, speed_factor, tolerance, segment_duration = parsed
+    try:
+        total, _, _ = _parse_duration_options(request.get_json(silent=True) or {}, fly=False)
+    except (TypeError, ValueError) as exc:
+        return jsonify({"error": f"Parametri traiettoria non validi: {exc}"}), 400
 
+    preview = _preview_trajectory(waypoints, False, speed_factor, segment_duration, total)
     started = manager.run_async(
         manager.robot.motion.execute_trajectory,
         waypoints,
         speed_factor=speed_factor,
         tolerance=tolerance,
         segment_duration=segment_duration,
+        total_duration=total,
     )
     if not started:
         return _busy()
-    return jsonify(
-        {
-            "status": "accepted",
-            "operation": "execute_trajectory",
-            "num_waypoints": len(waypoints),
-            "segment_duration": segment_duration,
-            "precheck_timeout_sec": ValidationLimits.from_env().timeout_sec,
-        }
-    ), 202
+    response = {
+        "status": "accepted",
+        "operation": "execute_trajectory",
+        "num_waypoints": len(waypoints),
+        "segment_duration": segment_duration,
+        "precheck_timeout_sec": ValidationLimits.from_env().timeout_sec,
+    }
+    if "duration" in preview:
+        response.update(duration=preview["duration"], requested_duration=preview.get("requested_duration"),
+                        min_duration=preview.get("min_duration"), lengthened=preview.get("lengthened", False),
+                        warning=_duration_warning(preview))
+    return jsonify(response), 202
 
 
 @robot_bp.route('/motion/execute-timed', methods=['POST'])
@@ -974,9 +1028,12 @@ def execute_trajectory_fly():
         blend_radius = float(body.get("blend_radius", 0.15))
         if not math.isfinite(blend_radius) or blend_radius < 0.0:
             raise ValueError("blend_radius deve essere un numero finito >= 0")
+        total, simplify, keep = _parse_duration_options(body, fly=True)
     except (TypeError, ValueError) as exc:
         return jsonify({"error": f"Parametri traiettoria non validi: {exc}"}), 400
 
+    preview = _preview_trajectory(waypoints, True, speed_factor, segment_duration, total,
+                                  blend_radius, simplify, keep)
     started = manager.run_async(
         manager.robot.motion.execute_trajectory_fly,
         waypoints,
@@ -984,19 +1041,25 @@ def execute_trajectory_fly():
         tolerance=tolerance,
         segment_duration=segment_duration,
         blend_radius=blend_radius,
+        total_duration=total,
+        simplify_tolerance=simplify,
+        keep_indices=keep,
     )
     if not started:
         return _busy()
-    return jsonify(
-        {
-            "status": "accepted",
-            "operation": "execute_trajectory_fly",
-            "num_waypoints": len(waypoints),
-            "segment_duration": segment_duration,
-            "blend_radius": blend_radius,
-            "precheck_timeout_sec": ValidationLimits.from_env().timeout_sec,
-        }
-    ), 202
+    response = {
+        "status": "accepted",
+        "operation": "execute_trajectory_fly",
+        "num_waypoints": len(waypoints),
+        "segment_duration": segment_duration,
+        "blend_radius": blend_radius,
+        "precheck_timeout_sec": ValidationLimits.from_env().timeout_sec,
+    }
+    if "duration" in preview:
+        response.update(duration=preview["duration"], requested_duration=preview.get("requested_duration"),
+                        lengthened=preview.get("lengthened", False), limited_by=preview.get("limited_by"),
+                        warning=_duration_warning(preview))
+    return jsonify(response), 202
 
 
 _REGRASP_KEYS = {
@@ -1121,6 +1184,32 @@ def force_apply():
     return _force_task_response(
         "hold", request.get_json(silent=True) or {}, ["force"], {"duration": "hold_time"}
     )
+
+
+@robot_bp.route("/motion-force/contact", methods=["POST"])
+@require_session
+def force_contact():
+    """Move to contact: avvicinamento lungo l'asse del tool fino al contatto, senza spingere.
+
+    Si ferma appena la forza supera la soglia di contatto e la forza torna a zero in
+    modo smooth. `force` (default 5 N) limita la spinta usata per avanzare; la posizione
+    del contatto è in last_operation / telemetria (`contact_position`).
+    ---
+    tags:
+      - Motion
+    responses:
+      202:
+        description: Task accepted (l'esito finale è in last_operation).
+      400:
+        description: Invalid parameters.
+      503:
+        description: Robot not connected.
+      409:
+        description: Robot is busy.
+    """
+    body = dict(request.get_json(silent=True) or {})
+    body.setdefault("force", 5.0)
+    return _force_task_response("contact", body, ["force"])
 
 
 @robot_bp.route("/motion-force/insert", methods=["POST"])

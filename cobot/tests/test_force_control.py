@@ -114,6 +114,24 @@ def test_hold_reaches_setpoint_force_against_wall():
     assert np.linalg.norm((plant.pose()[0] - plant.x0) - ((plant.pose()[0] - plant.x0) @ plant.a) * plant.a) < 5e-3
 
 
+def test_move_to_contact_stops_at_the_surface_without_pushing():
+    plant = SimPlant(wall(position=0.02))
+    params = make_params("contact", force=5.0, approach_speed=0.01)
+    controller = _controller(plant, params)
+    assert plant.run(controller, max_time=40.0)
+    assert controller.success is True and "contatto" in controller.reason
+    result = controller.result()
+    assert result["contact_position"] is not None
+    assert not any(i["phase"] == "run" for _, i in plant.log)  # nessuna fase di spinta
+    assert max(i["force_measured"] for _, i in plant.log) < 6.0
+    assert plant.log[-1][1]["force_measured"] < 2.0  # la forza è tornata a zero
+
+
+def test_move_to_contact_without_approach_speed_is_rejected():
+    with pytest.raises(ValueError, match="approach_speed"):
+        make_params("contact", force=5.0, approach_speed=0.0)
+
+
 def test_no_contact_fails_gracefully():
     plant = SimPlant(lambda depth, speed: 0.0)
     params = make_params("hold", force=10.0, max_approach_distance=0.01)

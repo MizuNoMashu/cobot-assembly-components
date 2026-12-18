@@ -9,6 +9,7 @@ Le operazioni lunghe (homing) usano lo stesso pattern async del motion.
 from flask import Blueprint, g, request, jsonify
 from app.robot_manager import RobotManager
 from app.routes._session_guard import require_session
+from franka_controller.gripper import GripperNotHomed
 
 gripper_bp = Blueprint("gripper", __name__, url_prefix="/api/gripper")
 manager = RobotManager()
@@ -19,7 +20,13 @@ def _not_connected():
 
 
 def _busy():
-    return jsonify({"error": "robot occupato"}), 409
+    status = manager.status_dict()
+    return jsonify({
+        "error": manager.busy_message(),
+        "error_code": "busy",
+        "current_operation": status["current_operation"],
+        "progress": status["progress"],
+    }), 409
 
 
 def _mark_failed(error):
@@ -369,6 +376,8 @@ def gripper_grasp():
         if not result:
             _mark_failed("operazione gripper terminata con esito negativo")
         return jsonify({"success": result}), 200
+    except GripperNotHomed as exc:
+        return jsonify({"error": str(exc), "error_code": "gripper_not_homed"}), 409
     except Exception as exc:
         _mark_failed(str(exc))
         return jsonify({"error": str(exc)}), 500
